@@ -226,6 +226,7 @@ fn compile_assign_stmt(c: mut Compiler) {
                     emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC2);
                     emit_load_slot(c, 0, ps);
                     emit_load_slot(c, 1, is);
+                    if elem.is_be == 1 { emit_bswap_rdx(c, elem.bits); }
                     emit_store_elem(c, t.elem_size);
                 }
                 expect(c, 36, "expected `;`");
@@ -937,6 +938,7 @@ fn compile_stmt(c: mut Compiler) -> bool {
         save mut decl: Ty = empty_ty();
         if eat(c, 38) {
             decl = parse_type(c);
+            no_endian(c, decl);
             has_ty = 1;
         }
         expect(c, 42, "expected `=` in save");

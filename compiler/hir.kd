@@ -144,6 +144,7 @@ fn hir_push_var(h: mut HirCtx, start: long, slen: long, mut_f: byte, decl_id: lo
 }
 
 fn hir_is_scalar_ty(t: Ty) -> bool {
+    if t.is_be == 1 { ret false; }
     ret t.kind == TyKind::Int || t.kind == TyKind::Bool || (t.kind == TyKind::Enum && t.bits == 8);
 }
 
@@ -321,6 +322,7 @@ fn hir_build_cast(c: mut Compiler, h: mut HirCtx) -> long in 0..16384 {
     save mut n: long in 0..16384 = hir_build_unary(c, h);
     while eat(c, 24) && h.aborted == 0 {
         save target: Ty = parse_type(c);
+        no_endian(c, target);
         save cur: Ty = get_ty(c, h.nodes[n].ty_id);
         if !hir_fits_int(cur, target) { h.aborted = 1; ret 0; }
         save mut res: Ty = target;
@@ -787,6 +789,7 @@ fn hir_build_stmt(c: mut Compiler, h: mut HirCtx) -> long in 0..16384 {
         save mut decl: Ty = empty_ty();
         if eat(c, 38) {
             decl = parse_type(c);
+            no_endian(c, decl);
             has_ty = 1;
             if !hir_is_scalar_ty(decl) && !(decl.kind == TyKind::Struct && is_mut == 0 && hir_is_supported_struct(c, decl.struct_id)) {
                 h.aborted = 1; ret 0;

@@ -40,6 +40,7 @@ Every fact you state — a range (`byte in 0..100`), a sign (`pos`, `nonzero`), 
 2. **Better optimization**: the compiler can use the facts to generate faster code.
 3. **No runtime checks**: whatever is proven needs no check at runtime.
 
+- **Byte order in the type**: `[be int; ..]` stores big-endian in memory and reads back native. View bytes with `buf as [be int; ..]`.
 - **Strict by default**: integers are non-negative and floats are finite. Anything wider is an explicit opt-in (`signed`, `wrap`, `inf`, `nan`), so the compiler never has to assume the worst.
 - **Proofs, not checks**: bounds, overflow, divide-by-zero, and `requires` are verified at compile time. If it can't be proven, it doesn't compile.
 - **Memory safety is static**: `alloc`, `own`, `free`, and exclusive `mut` rule out use-after-free, double-free, and aliasing.

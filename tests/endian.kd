@@ -1,0 +1,29 @@
+test "be 32-bit store and load" {
+    save buf: mut [byte; 8..9] = alloc(byte, 8);
+    save w: alias mut [be int; ..] = buf as alias mut [be int; ..];
+    w[0] = 0x01020304;
+    w[1] = 0xAABBCCDD;
+    assert buf[0] == 1;
+    assert buf[3] == 4;
+    assert buf[4] == 0xAA;
+    assert w[1] == 0xAABBCCDD;
+    save r: [int; ..] = buf as [int; ..];
+    assert r[0] == 0x04030201;
+}
+
+test "be 16 and 64-bit, signed" {
+    save buf: mut [byte; 8..9] = alloc(byte, 8);
+    save h: alias mut [be short; ..] = buf as alias mut [be short; ..];
+    h[0] = 0x1234;
+    assert buf[0] == 0x12;
+    assert buf[1] == 0x34;
+    save q: alias mut [be long; ..] = buf as alias mut [be long; ..];
+    q[0] = 0x0102030405060708;
+    assert buf[0] == 1;
+    assert buf[7] == 8;
+    save s: alias mut [be signed int; ..] = buf as alias mut [be signed int; ..];
+    s[0] = -2;
+    assert buf[0] == 0xFF;
+    assert buf[3] == 0xFE;
+    assert s[0] == -2;
+}

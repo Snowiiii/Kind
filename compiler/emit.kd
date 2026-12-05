@@ -512,6 +512,31 @@ fn emit_sys_alloc(c: mut Compiler) {
     emit8(c, 0x0F); emit8(c, 0x05);
 }
 
+// Byte-swap the low `bits` of rax after a load, then zero/sign-extend to 64 bits
+fn emit_bswap_rax_ext(c: mut Compiler, bits: byte, signed: byte) {
+    if bits == 16 {
+        emit8(c, 0x66); emit8(c, 0xC1); emit8(c, 0xC0); emit8(c, 8); // rol ax, 8
+        if signed == 1 { emit8(c, 0x48); emit8(c, 0x0F); emit8(c, 0xBF); emit8(c, 0xC0); } // movsx rax, ax
+        else { emit8(c, 0x0F); emit8(c, 0xB7); emit8(c, 0xC0); } // movzx eax, ax
+    } else if bits == 32 {
+        emit8(c, 0x0F); emit8(c, 0xC8); // bswap eax
+        if signed == 1 { emit8(c, 0x48); emit8(c, 0x63); emit8(c, 0xC0); } // movsxd rax, eax
+    } else if bits == 64 {
+        emit8(c, 0x48); emit8(c, 0x0F); emit8(c, 0xC8); // bswap rax
+    }
+}
+
+// Byte-swap the low `bits` of rdx before a store
+fn emit_bswap_rdx(c: mut Compiler, bits: byte) {
+    if bits == 16 {
+        emit8(c, 0x66); emit8(c, 0xC1); emit8(c, 0xC2); emit8(c, 8); // rol dx, 8
+    } else if bits == 32 {
+        emit8(c, 0x0F); emit8(c, 0xCA); // bswap edx
+    } else if bits == 64 {
+        emit8(c, 0x48); emit8(c, 0x0F); emit8(c, 0xCA); // bswap rdx
+    }
+}
+
 // Mask/sign-extend rax to t.bits for explicit `wrap` integer arithmetic
 fn emit_wrap_mask(c: mut Compiler, t: Ty) {
     if t.is_wrap == 0 || t.bits == 64 { ret; }

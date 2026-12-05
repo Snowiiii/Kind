@@ -3,7 +3,7 @@
 fn empty_ty() -> Ty {
     ret Ty {
         kind: TyKind::Void, signed: 0, bits: 0, mutable: 0, is_alias: 0, is_text: TextKind::None,
-        is_nonzero: 0, is_ieee: 0, is_lit: 0, is_stack: 0, is_owned: 0, is_wrap: 0,
+        is_nonzero: 0, is_ieee: 0, is_lit: 0, is_stack: 0, is_owned: 0, is_wrap: 0, is_be: 0,
         lo: 0, hi: 0, unbounded_u64: 0,
         flo: 0.0, fhi: 0.0, has_frange: 0,
         struct_id: 0, elem_ty_id: 0, elem_size: 0,
@@ -173,6 +173,9 @@ fn check_assignable(c: Compiler, from: Ty, to: Ty) {
         if fid < 65536 && tid < 65536 {
             save fe: Ty = get_ty(c, fid);
             save te: Ty = get_ty(c, tid);
+            if fe.kind == TyKind::Int && te.kind == TyKind::Int && fe.is_be != te.is_be {
+                fail_at(c, "byte order mismatch between `be` and native element types");
+            }
             check_assignable(c, fe, te);
             if to.kind == TyKind::Slice && to.mutable == 1 {
                 // Mutable slices are invariant in their element type

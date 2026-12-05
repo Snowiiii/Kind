@@ -65,6 +65,7 @@ struct Ty {
     is_stack: byte,      // 1=points to local stack alloca (cannot escape)
     is_owned: byte,      // 1=heap buffer owned by alloc() (can be freed once)
     is_wrap: byte,       // 1=opt-in 2's-complement wraparound integer arithmetic
+    is_be: byte,         // 1=big-endian in memory (array/slice element only; values in registers are native)
     lo: signed long,     // inclusive lower bound for int
     hi: signed long,     // inclusive upper bound for int (valid when unbounded_u64==0)
     unbounded_u64: byte, // 1=unsigned int upper bound > signed long::MAX (up to long::MAX)

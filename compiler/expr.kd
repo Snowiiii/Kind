@@ -453,11 +453,41 @@ fn compile_product(c: mut Compiler) -> Ty {
     ret t;
 }
 
+// `bytes as [be int; ..]`: reinterpret a byte buffer as wider integers (rax=ptr, rdx=len)
+fn compile_view_cast(c: mut Compiler, src: Ty, target: Ty) -> Ty {
+    if src.kind != TyKind::Slice && src.kind != TyKind::Array { fail_at(c, "can only cast a byte array/slice to another slice type"); }
+    if src.is_text != TextKind::None { fail_at(c, "cannot reinterpret text as integers"); }
+    save sid: long = src.elem_ty_id;
+    save tid: long = target.elem_ty_id;
+    if sid >= 65536 || tid >= 65536 { fail_at(c, "invalid view cast"); exit 1; }
+    save selem: Ty = get_ty(c, sid);
+    save telem: Ty = get_ty(c, tid);
+    if selem.kind != TyKind::Int || selem.bits != 8 || telem.kind != TyKind::Int { fail_at(c, "view cast needs `[byte; ..]` as source and an integer slice as target"); }
+    if target.mutable == 1 && (src.mutable == 0 || target.is_alias == 0) { fail_at(c, "mutable view cast needs a `mut` source and `alias mut` target"); }
+    save esz: long = target.elem_size;
+    save mut shift: byte = 0;
+    if esz == 2 { shift = 1; } else if esz == 4 { shift = 2; } else if esz == 8 { shift = 3; }
+    if shift != 0 {
+        emit8(c, 0x48); emit8(c, 0xC1); emit8(c, 0xEA); emit8(c, shift); // shr rdx, shift
+    }
+    save mut res: Ty = target;
+    res.is_stack = src.is_stack;
+    res.len_lo = src.len_lo >> shift;
+    res.len_hi = src.len_hi >> shift;
+    note(c, "view cast: length divided by element size");
+    ret res;
+}
+
 fn compile_cast(c: mut Compiler) -> Ty {
     save mut t: Ty = compile_unary(c);
     while eat(c, 24) { // as
         c.in_cond_var = 999999;
         save target: Ty = parse_type(c);
+        no_endian(c, target);
+        if target.kind == TyKind::Slice {
+            t = compile_view_cast(c, t, target);
+            continue;
+        }
         if target.kind != TyKind::Int && target.kind != TyKind::Float {
             fail_at(c, "cannot cast to this type");
         }
@@ -718,6 +748,10 @@ fn compile_postfix(c: mut Compiler) -> Ty {
                 c.expr_has_range = 0;
             } else {
                 emit_load_elem(c, t.elem_size, elem.signed);
+                if elem.is_be == 1 {
+                    emit_bswap_rax_ext(c, elem.bits, elem.signed);
+                    elem.is_be = 0;
+                }
                 if t.is_text == TextKind::Ascii { elem.hi = 127; }
                 t = elem;
                 c.expr_root_id = 999999;
@@ -890,6 +924,7 @@ fn compile_array_lit(c: mut Compiler, expected: Ty) -> Ty {
         } else {
             emit_mov_r64_imm(c, 1, i as long);
             emit_load_slot(c, 2, eslots[i]);
+            if elem_ty.is_be == 1 { emit_bswap_rdx(c, elem_ty.bits); }
             emit_store_elem(c, esz);
         }
         i = i + 1;

@@ -317,6 +317,10 @@ set +e; tf_out=$("$TMP/tf"); tf_code=$?; set -e
 if [ "$tf_code" -eq 1 ] && echo "$tf_out" | grep -q "test bad ... assertion failed at line 1"; then PASS=$((PASS + 1)); else echo "FAIL [assert_failure]: exit $tf_code: $tf_out"; FAIL=$((FAIL + 1)); fi
 err_compile "test_in_fn" 'fn f() { test "x" { } } exit 0;' "only allowed at top level"
 
+err_compile "be_on_local" 'save x: be int = 1; exit 0;' "only valid on array/slice element types"
+err_compile "be_on_byte" 'fn f(a: [be byte; ..]) { } exit 0;' "16, 32 or 64-bit"
+err_compile "be_mismatch" 'fn f(a: [int; ..]) { } fn g(a: [be int; ..]) { f(a); } exit 0;' "byte order mismatch"
+
 echo ""
 echo "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

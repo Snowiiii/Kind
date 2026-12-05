@@ -113,6 +113,11 @@ fn ty_elem_size(t: Ty) -> long {
     }
 }
 
+// `be` is a memory layout: only array/slice element types may carry it
+fn no_endian(c: Compiler, t: Ty) {
+    if t.is_be == 1 { fail_at(c, "`be` is only valid on array/slice element types"); }
+}
+
 fn parse_type(c: mut Compiler) -> Ty {
     save mut is_mut: byte = 0;
     save mut is_alias: byte = 0;
@@ -120,6 +125,7 @@ fn parse_type(c: mut Compiler) -> Ty {
     save mut is_ieee: byte = 0;
     save mut is_own: byte = 0;
     save mut is_wrap: byte = 0;
+    save mut endian: byte = 0; // 1=le, 2=be
     save mut sign_mode: SignMode = SignMode::NonNeg;
     while true {
         if eat(c, 13) { is_mut = 1; continue; }
@@ -151,6 +157,12 @@ fn parse_type(c: mut Compiler) -> Ty {
                 is_wrap = 1;
                 continue;
             }
+            if span_eq_str(c.src, qt.start, qt.len, "be") || span_eq_str(c.src, qt.start, qt.len, "le") {
+                if endian != 0 { fail_at(c, "duplicate byte-order qualifier"); }
+                if span_eq_str(c.src, qt.start, qt.len, "be") { endian = 2; } else { endian = 1; }
+                save _e: bool = eat(c, 1);
+                continue;
+            }
             if span_eq_str(c.src, qt.start, qt.len, "pos") {
                 if sign_mode != SignMode::NonNeg { fail_at(c, "duplicate sign qualifier"); }
                 save _e: bool = eat(c, 1);
@@ -175,7 +187,7 @@ fn parse_type(c: mut Compiler) -> Ty {
 
     // [T; len] or [T; lo..hi]
     if eat(c, 34) {
-        if is_nz == 1 || is_ieee != 0 || sign_mode != SignMode::NonNeg { fail_at(c, "numeric qualifiers cannot apply to array/slice"); }
+        if is_nz == 1 || is_ieee != 0 || endian != 0 || sign_mode != SignMode::NonNeg { fail_at(c, "numeric qualifiers cannot apply to array/slice"); }
         save elem: Ty = parse_type(c);
         if elem.kind == TyKind::Slice || elem.kind == TyKind::Array { fail_at(c, "nested arrays/slices are not supported"); }
         expect(c, 36, "expected `;` in array/slice type");
@@ -229,6 +241,7 @@ fn parse_type(c: mut Compiler) -> Ty {
 
     // ascii[...] / utf8[...]
     if peek_kind(c) == 27 || peek_kind(c) == 28 {
+        if endian != 0 { fail_at(c, "`be`/`le` only apply to integer types"); }
         if is_mut == 1 || is_alias == 1 { fail_at(c, "mutable strings are not supported, use `mut [byte; ..]`"); }
         save mut tk: TextKind = TextKind::Ascii;
         if peek_kind(c) == 28 { tk = TextKind::Utf8; }
@@ -289,10 +302,11 @@ fn parse_type(c: mut Compiler) -> Ty {
         save t: Tok = peek_tok(c);
         save _e: bool = eat(c, 29);
         if t.val == 512 { // bool
-            if is_nz == 1 || is_ieee != 0 || sign_mode != SignMode::NonNeg { fail_at(c, "numeric qualifiers cannot apply to bool"); }
+            if is_nz == 1 || is_ieee != 0 || endian != 0 || sign_mode != SignMode::NonNeg { fail_at(c, "numeric qualifiers cannot apply to bool"); }
             ret bool_ty();
         }
         if t.val == 768 || t.val == 832 { // float / double
+            if endian != 0 { fail_at(c, "`be`/`le` only apply to integer types"); }
             save mut fbits: byte = 64;
             if t.val == 768 { fbits = 32; }
             save mut ft: Ty = float_ty(fbits, is_ieee);
@@ -339,6 +353,10 @@ fn parse_type(c: mut Compiler) -> Ty {
         save bits: byte = (t.val & 0xFF) as byte;
         save mut it: Ty = int_ty(is_sgn, bits);
         it.is_wrap = is_wrap;
+        if endian != 0 {
+            if bits < 16 { fail_at(c, "`be`/`le` need a 16, 32 or 64-bit integer"); }
+            if endian == 2 { it.is_be = 1; }
+        }
         match sign_mode {
             SignMode::Pos => {
                 it.lo = 1;
@@ -371,7 +389,7 @@ fn parse_type(c: mut Compiler) -> Ty {
 
     // Enum or Struct type name
     if peek_kind(c) == 1 {
-        if is_nz == 1 || is_ieee != 0 || sign_mode != SignMode::NonNeg { fail_at(c, "numeric qualifiers cannot apply to struct/enum"); }
+        if is_nz == 1 || is_ieee != 0 || endian != 0 || sign_mode != SignMode::NonNeg { fail_at(c, "numeric qualifiers cannot apply to struct/enum"); }
         save t: Tok = expect_ident(c);
         save eid: long = find_enum(c, t.start, t.len);
         if eid < 128 {
@@ -456,6 +474,7 @@ fn prescan_decls(c: mut Compiler) {
                 save fname: Tok = expect_ident(c);
                 expect(c, 38, "expected `:` after field name");
                 save fty: Ty = parse_type(c);
+                no_endian(c, fty);
                 if !is_zero_valid_ty(c, fty) { zvalid = 0; }
                 save fty_id = intern_ty(c, fty);
                 save fi = c.field_len;
@@ -528,6 +547,7 @@ fn prescan_decls(c: mut Compiler) {
                 save mut vty_id: long in 0..65536 = 0;
                 if eat(c, 30) { // (PayloadTy)
                     save pty: Ty = parse_type(c);
+                    no_endian(c, pty);
                     if pty.kind == TyKind::Array || pty.kind == TyKind::Enum {
                         fail_at(c, "enum payload must be scalar, slice, or struct");
                     }
@@ -603,6 +623,7 @@ fn prescan_decls(c: mut Compiler) {
                 save pname: Tok = expect_ident(c);
                 expect(c, 38, "expected `:`");
                 save pty: Ty = parse_type(c);
+                no_endian(c, pty);
                 if pty.is_text != TextKind::None && pty.is_lit == 1 {
                     fail_at(c, "string parameter needs a length, e.g. ascii[..]");
                 }
@@ -623,6 +644,7 @@ fn prescan_decls(c: mut Compiler) {
             save mut rty: Ty = empty_ty();
             if eat(c, 41) {
                 rty = parse_type(c);
+                no_endian(c, rty);
                 if rty.kind == TyKind::Array { fail_at(c, "returning fixed arrays is not supported, return a slice"); }
             }
             save rty_id = intern_ty(c, rty);
