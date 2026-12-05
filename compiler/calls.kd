@@ -240,144 +240,43 @@ fn compile_builtin_call(c: mut Compiler, name_start: long, name_len: long) -> Ty
         note(c, "realloc proven live and within bounds: old handle moved");
         ret res;
     }
-    if span_eq_str(src, name_start, name_len, "tcp_listen") {
-        save pt: Ty = compile_expr(c);
-        expect(c, 31, "expected `)` in tcp_listen");
-        if pt.kind != TyKind::Int || pt.lo < 0 || pt.unbounded_u64 == 1 || pt.hi > 65535 {
-            fail_at(c, "tcp_listen port must be proven in 0..65536");
-        }
-        emit_sys_tcp_listen(c);
-        ret int_ty(1, 32);
-    }
-    if span_eq_str(src, name_start, name_len, "tcp_connect") {
-        save it: Ty = compile_expr(c);
-        if it.kind != TyKind::Int || it.lo < 0 { fail_at(c, "tcp_connect ip must be non-negative int"); }
-        save ip_slot: long = alloc_slot(c);
-        emit_store_slot(c, ip_slot, 0);
-        expect(c, 37, "expected `,` in tcp_connect");
-        save pt: Ty = compile_expr(c);
-        expect(c, 31, "expected `)` in tcp_connect");
-        if pt.kind != TyKind::Int || pt.lo < 0 || pt.unbounded_u64 == 1 || pt.hi > 65535 {
-            fail_at(c, "tcp_connect port must be proven in 0..65536");
-        }
-        save p_slot: long = alloc_slot(c);
-        emit_store_slot(c, p_slot, 0);
-        emit_sys_tcp_connect(c, ip_slot, p_slot);
-        ret int_ty(1, 32);
-    }
-    if span_eq_str(src, name_start, name_len, "tcp_accept") {
-        save ft: Ty = compile_expr(c);
-        expect(c, 31, "expected `)` in tcp_accept");
-        if ft.kind != TyKind::Int || ft.lo < 0 { fail_at(c, "tcp_accept fd must be non-negative int"); }
-        emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC7); // rdi = fd
-        emit_sys_tcp_accept(c);
-        ret int_ty(1, 32);
-    }
-    if span_eq_str(src, name_start, name_len, "fd_read") {
-        save ft: Ty = compile_expr(c);
-        if ft.kind != TyKind::Int || ft.lo < 0 { fail_at(c, "fd_read fd must be non-negative int"); }
-        save fs: long = alloc_slot(c);
-        emit_store_slot(c, fs, 0);
-        expect(c, 37, "expected `,` in fd_read");
+    if span_eq_str(src, name_start, name_len, "ptr") {
         save bt: Ty = compile_expr(c);
-        expect(c, 31, "expected `)` in fd_read");
-        if (bt.kind != TyKind::Slice && bt.kind != TyKind::Array) || bt.mutable == 0 || bt.elem_size != 1 {
-            fail_at(c, "fd_read expects a mutable byte buffer");
-        }
-        emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC6); // rsi = ptr (rdx already = len)
-        emit_load_slot(c, 7, fs); // rdi = fd
-        emit_sys_fd_read(c);
-        ret int_ty(1, 64);
-    }
-    if span_eq_str(src, name_start, name_len, "fd_write") {
-        save ft: Ty = compile_expr(c);
-        if ft.kind != TyKind::Int || ft.lo < 0 { fail_at(c, "fd_write fd must be non-negative int"); }
-        save fs: long = alloc_slot(c);
-        emit_store_slot(c, fs, 0);
-        expect(c, 37, "expected `,` in fd_write");
-        save bt: Ty = compile_expr(c);
-        expect(c, 31, "expected `)` in fd_write");
-        if (bt.kind != TyKind::Slice && bt.kind != TyKind::Array) || bt.elem_size != 1 {
-            fail_at(c, "fd_write expects a byte slice or string");
-        }
-        emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC6); // rsi = ptr (rdx already = len)
-        emit_load_slot(c, 7, fs); // rdi = fd
-        emit_sys_fd_write(c);
-        ret int_ty(1, 64);
-    }
-    if span_eq_str(src, name_start, name_len, "fd_close") {
-        save ft: Ty = compile_expr(c);
-        expect(c, 31, "expected `)` in fd_close");
-        if ft.kind != TyKind::Int || ft.lo < 0 { fail_at(c, "fd_close fd must be non-negative int"); }
-        emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC7);
-        emit_sys_fd_close(c);
-        ret empty_ty();
-    }
-    if span_eq_str(src, name_start, name_len, "epoll_create") {
-        expect(c, 31, "expected `)` in epoll_create");
-        emit_sys_epoll_create(c);
-        ret int_ty(1, 32);
-    }
-    if span_eq_str(src, name_start, name_len, "epoll_ctl") {
-        save t1: Ty = compile_expr(c);
-        if t1.kind != TyKind::Int || t1.lo < 0 { fail_at(c, "epoll_ctl epfd must be non-negative int"); }
-        save s1: long = alloc_slot(c); emit_store_slot(c, s1, 0);
-        expect(c, 37, "expected `,` in epoll_ctl");
-        save t2: Ty = compile_expr(c);
-        if t2.kind != TyKind::Int || t2.lo < 0 { fail_at(c, "epoll_ctl op must be non-negative int"); }
-        save s2: long = alloc_slot(c); emit_store_slot(c, s2, 0);
-        expect(c, 37, "expected `,` in epoll_ctl");
-        save t3: Ty = compile_expr(c);
-        if t3.kind != TyKind::Int || t3.lo < 0 { fail_at(c, "epoll_ctl fd must be non-negative int"); }
-        save s3: long = alloc_slot(c); emit_store_slot(c, s3, 0);
-        expect(c, 37, "expected `,` in epoll_ctl");
-        save t4: Ty = compile_expr(c);
-        expect(c, 31, "expected `)` in epoll_ctl");
-        if t4.kind != TyKind::Int || t4.lo < 0 { fail_at(c, "epoll_ctl events must be non-negative int"); }
-        save s4: long = alloc_slot(c); emit_store_slot(c, s4, 0);
-        emit_sys_epoll_ctl(c, s1, s2, s3, s4);
-        ret int_ty(1, 32);
-    }
-    if span_eq_str(src, name_start, name_len, "epoll_wait") {
-        save t1: Ty = compile_expr(c);
-        if t1.kind != TyKind::Int || t1.lo < 0 { fail_at(c, "epoll_wait epfd must be non-negative int"); }
-        save s1: long = alloc_slot(c); emit_store_slot(c, s1, 0);
-        expect(c, 37, "expected `,` in epoll_wait");
-        save bt: Ty = compile_expr(c);
-        if (bt.kind != TyKind::Slice && bt.kind != TyKind::Array) || bt.mutable == 0 || bt.elem_size != 4 {
-            fail_at(c, "epoll_wait expects a mutable [int; ..] output buffer");
-        }
-        save bp: long = alloc_slot(c); save bl: long = alloc_slot(c);
-        emit_store_slot(c, bp, 0); emit_store_slot(c, bl, 2);
-        expect(c, 37, "expected `,` in epoll_wait");
-        save tt: Ty = compile_expr(c);
-        expect(c, 31, "expected `)` in epoll_wait");
-        if tt.kind != TyKind::Int { fail_at(c, "epoll_wait timeout must be an integer"); }
-        save ts: long = alloc_slot(c); emit_store_slot(c, ts, 0);
-        emit_sys_epoll_wait(c, s1, bp, bl, ts);
-        ret int_ty(1, 32);
-    }
-    if span_eq_str(src, name_start, name_len, "clock_ns") {
-        expect(c, 31, "expected `)` in clock_ns");
-        emit_sys_clock_ns(c);
+        expect(c, 31, "expected `)` in ptr");
+        if bt.kind != TyKind::Slice && bt.kind != TyKind::Array { fail_at(c, "ptr expects an array or slice"); }
+        note(c, "ptr: raw address of the buffer's first element");
         ret int_ty(0, 64);
     }
-    if span_eq_str(src, name_start, name_len, "sleep_ms") {
-        save mt: Ty = compile_expr(c);
-        expect(c, 31, "expected `)` in sleep_ms");
-        if mt.kind != TyKind::Int || mt.lo < 0 { fail_at(c, "sleep_ms expects non-negative ms"); }
-        emit_sys_sleep_ms(c);
-        ret empty_ty();
-    }
-    if span_eq_str(src, name_start, name_len, "random_bytes") {
-        save bt: Ty = compile_expr(c);
-        expect(c, 31, "expected `)` in random_bytes");
-        if (bt.kind != TyKind::Slice && bt.kind != TyKind::Array) || bt.mutable == 0 || bt.elem_size != 1 {
-            fail_at(c, "random_bytes expects a mutable byte buffer");
+    if span_eq_str(src, name_start, name_len, "syscall") {
+        save nt: Ty = compile_expr(c);
+        if nt.kind != TyKind::Int || nt.lo < 0 || nt.unbounded_u64 == 1 || nt.hi > 1023 {
+            fail_at(c, "syscall number must be proven in 0..1024");
         }
-        emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC7); // rdi = ptr
-        emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xD6); // rsi = len
-        emit_sys_random_bytes(c);
+        save slots: mut [long; 7..8] = alloc(long, 7);
+        slots[0] = alloc_slot(c);
+        emit_store_slot(c, slots[0], 0);
+        save mut n: long in 0..7 = 0;
+        while eat(c, 37) {
+            if n >= 6 { fail_at(c, "syscall takes at most 6 arguments"); exit 1; }
+            save at: Ty = compile_expr(c);
+            if at.kind != TyKind::Int { fail_at(c, "syscall arguments must be integers (use ptr() for buffers)"); }
+            slots[n + 1] = alloc_slot(c);
+            emit_store_slot(c, slots[n + 1], 0);
+            n = n + 1;
+        }
+        expect(c, 31, "expected `)` in syscall");
+        // Linux x86-64 argument registers: rdi, rsi, rdx, r10, r8, r9
+        save mut i: long in 0..7 = 0;
+        while i < n && i < 6 {
+            save mut reg: byte in 0..16 = 7;
+            if i == 1 { reg = 6; } else if i == 2 { reg = 2; } else if i == 3 { reg = 10; }
+            else if i == 4 { reg = 8; } else if i == 5 { reg = 9; }
+            emit_load_slot(c, reg, slots[i + 1]);
+            i = i + 1;
+        }
+        emit_load_slot(c, 0, slots[0]);
+        emit8(c, 0x0F); emit8(c, 0x05);
+        note(c, "syscall: raw Linux system call, result in rax");
         ret int_ty(1, 64);
     }
     fail_at(c, "unknown builtin");
@@ -386,6 +285,8 @@ fn compile_builtin_call(c: mut Compiler, name_start: long, name_len: long) -> Ty
 
 fn is_builtin(src: [byte; ..], s: long, l: long) -> bool {
     ret span_eq_str(src, s, l, "print")
+        || span_eq_str(src, s, l, "ptr")
+        || span_eq_str(src, s, l, "syscall")
         || span_eq_str(src, s, l, "eprint")
         || span_eq_str(src, s, l, "len")
         || span_eq_str(src, s, l, "chars")
@@ -397,19 +298,7 @@ fn is_builtin(src: [byte; ..], s: long, l: long) -> bool {
         || span_eq_str(src, s, l, "bits")
         || span_eq_str(src, s, l, "alloc")
         || span_eq_str(src, s, l, "free")
-        || span_eq_str(src, s, l, "realloc")
-        || span_eq_str(src, s, l, "tcp_listen")
-        || span_eq_str(src, s, l, "tcp_connect")
-        || span_eq_str(src, s, l, "tcp_accept")
-        || span_eq_str(src, s, l, "fd_read")
-        || span_eq_str(src, s, l, "fd_write")
-        || span_eq_str(src, s, l, "fd_close")
-        || span_eq_str(src, s, l, "epoll_create")
-        || span_eq_str(src, s, l, "epoll_ctl")
-        || span_eq_str(src, s, l, "epoll_wait")
-        || span_eq_str(src, s, l, "clock_ns")
-        || span_eq_str(src, s, l, "sleep_ms")
-        || span_eq_str(src, s, l, "random_bytes");
+        || span_eq_str(src, s, l, "realloc");
 }
 
 fn req_operand_ty(arg_tys: [Ty; 32..33], is_len: byte, param_idx: long in 0..64, cval: signed long) -> Ty {

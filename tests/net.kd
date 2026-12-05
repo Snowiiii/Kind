@@ -1,0 +1,35 @@
+import "../std/net.kd";
+
+test "tcp loopback with epoll" {
+    save lfd: signed long = tcp_listen(19876);
+    assert lfd >= 0;
+    save ep: signed long = epoll_create();
+    assert ep >= 0;
+    assert epoll_ctl(ep, 1, lfd, 1) >= 0;
+    save cfd: signed long = tcp_connect(0x0100007F, 19876);
+    assert cfd >= 0;
+    save mut ready: [int; 6] = [0, 0, 0, 0, 0, 0];
+    assert epoll_wait(ep, ready, 1000) >= 1;
+    assert epoll_fd(ready, 0) == lfd;
+    save sfd: signed long = tcp_accept(lfd);
+    assert sfd >= 0;
+    save msg: [byte; 2] = [65, 66];
+    assert fd_write(cfd, msg) == 2;
+    save mut rbuf: [byte; 4] = [0, 0, 0, 0];
+    assert fd_read(sfd, rbuf) == 2;
+    assert rbuf[0] == 65;
+    assert rbuf[1] == 66;
+    fd_close(sfd);
+    fd_close(cfd);
+    fd_close(ep);
+    fd_close(lfd);
+}
+
+test "clock, sleep and random" {
+    save t1: long = clock_ns();
+    sleep_ms(2);
+    save t2: long = clock_ns();
+    assert t2 > t1;
+    save mut rnd: [byte; 8] = [0, 0, 0, 0, 0, 0, 0, 0];
+    assert random_bytes(rnd) == 8;
+}

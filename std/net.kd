@@ -1,0 +1,114 @@
+// ===================== std/net.kd =====================
+// Linux file descriptors, TCP, epoll, clock and random, built on the
+// `syscall(nr, ...)` intrinsic. Negative results are -errno.
+
+fn fd_read(fd: long, buf: mut [byte; ..]) -> signed long {
+    ret syscall(0, fd, ptr(buf), len(buf));
+}
+
+fn fd_write(fd: long, buf: [byte; ..]) -> signed long {
+    ret syscall(1, fd, ptr(buf), len(buf));
+}
+
+fn fd_write_str(fd: long, s: utf8[..]) -> signed long {
+    ret syscall(1, fd, ptr(s), len(s));
+}
+
+fn fd_close(fd: long) {
+    save _r: signed long = syscall(3, fd);
+}
+
+fn random_bytes(buf: mut [byte; ..]) -> signed long {
+    ret syscall(318, ptr(buf), len(buf), 0);
+}
+
+// Sleep for `ms` milliseconds.
+fn sleep_ms(ms: long in 0..1000000000) {
+    save mut ts: [long; 2] = [0, 0];
+    ts[0] = ms / 1000;
+    ts[1] = (ms % 1000) * 1000000;
+    save _r: signed long = syscall(35, ptr(ts), 0);
+}
+
+// Monotonic clock in nanoseconds.
+fn clock_ns() -> long {
+    save mut ts: [long; 2] = [0, 0];
+    save _r: signed long = syscall(228, 1, ptr(ts));
+    save sec: long in 0..3000000000 = ts[0] % 3000000000;
+    save ns: long in 0..1000000000 = ts[1] % 1000000000;
+    save whole: long in 0..3000000000000000000 = sec * 1000000000;
+    ret whole + ns;
+}
+
+// Fresh non-blocking TCP socket.
+fn tcp_socket() -> signed long {
+    ret syscall(41, 2, 2049, 0);
+}
+
+// sockaddr_in: family (2 bytes), port (big-endian), address (raw, network order).
+fn tcp_sockaddr(sa: mut [byte; 16..], ip_be: long in 0..4294967296, port: long in 0..65536) {
+    mem_zero16(sa);
+    sa[0] = 2;
+    save ports: alias mut [be short; ..] = sa as alias mut [be short; ..];
+    ports[1] = port;
+    save ips: alias mut [le int; ..] = sa as alias mut [le int; ..];
+    ips[1] = ip_be;
+}
+
+fn mem_zero16(sa: mut [byte; 16..]) {
+    for i in 0..16 { sa[i] = 0; }
+}
+
+// Listen on 0.0.0.0:port. Returns the fd or a negative error.
+fn tcp_listen(port: long in 0..65536) -> signed long {
+    save fd: signed long = tcp_socket();
+    if fd < 0 { ret fd; }
+    save mut one: [int; 1] = [1];
+    save _o: signed long = syscall(54, fd, 1, 2, ptr(one), 4);
+    save mut sa: [byte; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    tcp_sockaddr(sa, 0, port);
+    save b: signed long = syscall(49, fd, ptr(sa), 16);
+    if b < 0 { save _c: signed long = syscall(3, fd); ret b; }
+    save l: signed long = syscall(50, fd, 128);
+    if l < 0 { save _c: signed long = syscall(3, fd); ret l; }
+    ret fd;
+}
+
+// Connect to ip:port; `ip_be` is the address as stored in memory (127.0.0.1 = 0x0100007F).
+fn tcp_connect(ip_be: long in 0..4294967296, port: long in 0..65536) -> signed long {
+    save fd: signed long = syscall(41, 2, 1, 0);
+    if fd < 0 { ret fd; }
+    save mut sa: [byte; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    tcp_sockaddr(sa, ip_be, port);
+    save r: signed long = syscall(42, fd, ptr(sa), 16);
+    if r < 0 { save _c: signed long = syscall(3, fd); ret r; }
+    ret fd;
+}
+
+fn tcp_accept(listen_fd: long) -> signed long {
+    ret syscall(288, listen_fd, 0, 0, 2048);
+}
+
+fn epoll_create() -> signed long {
+    ret syscall(291, 0);
+}
+
+// Register `fd` with the given event mask (1 = readable).
+fn epoll_ctl(ep: long, op: long, fd: long, events: long in 0..4294967296) -> signed long {
+    save mut ev: [int; 3] = [0, 0, 0]; // packed struct epoll_event: u32 events, u64 data
+    ev[0] = events;
+    ev[1] = fd & 0x7FFFFFFF;
+    ret syscall(233, ep, op, fd, ptr(ev));
+}
+
+// `evs` holds 3 ints per event (events, data lo, data hi). Returns the ready count.
+fn epoll_wait(ep: long, evs: mut [int; 3..], timeout: signed long) -> signed long {
+    ret syscall(232, ep, ptr(evs), len(evs) / 3, timeout);
+}
+
+// fd registered for the i-th ready event (0 if `i` is out of range).
+fn epoll_fd(evs: [int; 3..], i: long in 0..1000000) -> long {
+    save k: long = i * 3 + 1;
+    if k < len(evs) { ret evs[k]; }
+    ret 0;
+}

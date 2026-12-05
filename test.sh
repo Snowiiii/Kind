@@ -226,9 +226,11 @@ err_compile "own_use_after_move" 'fn drop_buf(b: own mut [byte; ..]) { free(b); 
 ok_run "realloc_grow" 'save b1: mut [byte in 0..50; 4..5] = alloc(byte in 0..50, 4); b1[0] = 11; b1[3] = 22; save b2: mut [byte in 0..50; 8..9] = realloc(b1, 8); b2[7] = 33; save s: byte in 0..200 = b2[0] + b2[3] + b2[7]; free(b2); exit s;' 66
 err_compile "realloc_use_old" 'save b1: mut [byte; 4..5] = alloc(byte, 4); save b2: mut [byte; 8..9] = realloc(b1, 8); exit b1[0];' "use after free"
 
-echo "=== 19. TCP Networking, Epoll, Clock, Sleep & Random Syscalls ==="
-ok_run "net_tcp_epoll_loopback" 'save lfd: signed int = tcp_listen(19876); if lfd < 0 { exit 1; } save ep: signed int = epoll_create(); if ep < 0 { fd_close(lfd); exit 2; } save cr: signed int = epoll_ctl(ep, 1, lfd, 1); if cr < 0 { exit 3; } save cfd: signed int = tcp_connect(0x0100007F, 19876); if cfd < 0 { exit 4; } save mut ready: [int; 4] = [0, 0, 0, 0]; save n: signed int = epoll_wait(ep, ready, 1000); if n < 1 { exit 5; } save sfd: signed int = tcp_accept(lfd); if sfd < 0 { exit 6; } save msg: [byte; 2] = [65, 66]; save wn: signed long = fd_write(cfd, msg); if wn != 2 { exit 7; } save mut rbuf: [byte; 4] = [0, 0, 0, 0]; save rn: signed long = fd_read(sfd, rbuf); fd_close(sfd); fd_close(cfd); fd_close(ep); fd_close(lfd); if rn == 2 && rbuf[0] == 65 && rbuf[1] == 66 { exit 42; } exit 8;' 42
-ok_run "sys_clock_sleep_random" 'save t1: long = clock_ns(); sleep_ms(2); save t2: long = clock_ns(); save mut rnd: [byte; 8] = [0,0,0,0,0,0,0,0]; save rn: signed long = random_bytes(rnd); if t2 > t1 && rn == 8 { exit 0; } exit 1;' 0
+echo "=== 19. syscall intrinsic (std/net lives in tests/net.kd) ==="
+
+ok_run "syscall_write" 'save msg: ascii[2] = "hi"; save r: signed long = syscall(1, 1, ptr(msg), 2); if r == 2 { exit 7; } exit 1;' 7 "hi"
+err_compile "syscall_ptr_arg" 'save x: signed long = syscall(1, 1, 5, 2, 3, 4, 5, 6); exit 0;' "at most 6 arguments"
+err_compile "syscall_non_int" 'save a: [byte; 2] = [1, 2]; save x: signed long = syscall(1, a); exit 0;' "must be integers"
 
 echo "=== 20. 2-Tier Structured HIR -> LIR Optimizer (Inlining, SROA, Linear-Scan) ==="
 ok_run "hir_inline_sroa_loop" 'struct Vec2 { x: byte in 0..50, y: byte in 0..50 } fn add_x(a: Vec2, b: Vec2) -> byte in 0..100 { ret a.x + b.x; } fn run(n: byte in 0..20) -> byte in 0..200 { save p: Vec2 = Vec2 { x: n, y: 5 }; save mut res: byte in 0..200 = 0; for i in 0..6 { save q: Vec2 = Vec2 { x: i as byte, y: 9 }; save v: byte in 0..100 = add_x(p, q); res = v + v; } ret res; } exit run(10);' 30

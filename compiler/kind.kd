@@ -7,7 +7,6 @@ import "../std/ascii.kd";
 import "types.kd";
 import "loader.kd";
 import "emit.kd";
-import "net.kd";
 import "lex.kd";
 import "check.kd";
 import "opt.kd";
