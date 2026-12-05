@@ -1,0 +1,33 @@
+// ===================== std/sort.kd =====================
+// Sorting and searching for long slices (bounds proven at compile time).
+
+// j - 1, or 0 when j is 0 or out of range.
+fn sort_dec(j: long) -> long in 0..1073741824 {
+    if j > 0 && j < 1073741825 { ret j - 1; }
+    ret 0;
+}
+
+fn sort_long(a: mut [long; ..]) {
+    for i in 1..len(a) {
+        save key: long = a[i];
+        save mut j: long = i;
+        while j > 0 && j <= len(a) {
+            save p = sort_dec(j);
+            if p >= len(a) { break; }
+            if a[p] <= key { break; }
+            if j < len(a) { a[j] = a[p]; }
+            j = p;
+        }
+        if j < len(a) { a[j] = key; }
+    }
+}
+
+fn is_sorted_long(a: [long; ..]) -> bool {
+    for i in 1..len(a) {
+        save p = sort_dec(i);
+        if i < len(a) && p < len(a) {
+            if a[p] > a[i] { ret false; }
+        }
+    }
+    ret true;
+}

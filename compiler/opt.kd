@@ -1,0 +1,146 @@
+// ===================== Optimizer =====================
+// Constant folding, range-decided comparison folding, power-of-2 strength
+// reduction, immediate ALU/CMP fast paths, and callee-saved register allocation.
+
+fn fits_i32(v: signed long) -> bool {
+    ret v >= -2147483648 && v <= 2147483647;
+}
+
+// If `v` is a positive power of two (2^k, 0 <= k < 64), returns k; otherwise 64.
+fn pow2_shift(v: signed long) -> byte in 0..65 {
+    if v <= 0 { ret 64; }
+    save vu = v as long;
+    if (vu & (vu - 1)) != 0 { ret 64; }
+    save mut k: byte in 0..65 = 0;
+    save mut x: long = vu;
+    while x > 1 && k < 63 {
+        x = x >> 1;
+        k = k + 1;
+    }
+    ret k;
+}
+
+// Fold a comparison purely from Kind's proven ranges:
+fn fold_range_cmp(op: byte, a: Ty, b: Ty) -> FoldResult {
+    if a.kind != TyKind::Int || b.kind != TyKind::Int { ret FoldResult::Unknown; }
+    if a.unbounded_u64 == 1 || b.unbounded_u64 == 1 { ret FoldResult::Unknown; }
+    save alo: signed long = a.lo;
+    save ahi: signed long = a.hi;
+    save blo: signed long = b.lo;
+    save bhi: signed long = b.hi;
+    if op == 43 { // ==
+        if alo == ahi && blo == bhi && alo == blo { ret FoldResult::AlwaysTrue; }
+        if ahi < blo || alo > bhi { ret FoldResult::AlwaysFalse; }
+    } else if op == 44 { // !=
+        if alo == ahi && blo == bhi && alo == blo { ret FoldResult::AlwaysFalse; }
+        if ahi < blo || alo > bhi { ret FoldResult::AlwaysTrue; }
+    } else if op == 45 { // <
+        if ahi < blo { ret FoldResult::AlwaysTrue; }
+        if alo >= bhi { ret FoldResult::AlwaysFalse; }
+    } else if op == 46 { // <=
+        if ahi <= blo { ret FoldResult::AlwaysTrue; }
+        if alo > bhi { ret FoldResult::AlwaysFalse; }
+    } else if op == 47 { // >
+        if alo > bhi { ret FoldResult::AlwaysTrue; }
+        if ahi <= blo { ret FoldResult::AlwaysFalse; }
+    } else if op == 48 { // >=
+        if alo >= bhi { ret FoldResult::AlwaysTrue; }
+        if ahi < blo { ret FoldResult::AlwaysFalse; }
+    }
+    ret FoldResult::Unknown;
+}
+
+// Emit optimized `rax = rax <op> imm` when RHS is a known constant `v` (and LHS has type `a`).
+// Returns true if emitted without needing rcx, false if caller should fall back to register op.
+fn emit_binop_const_rhs(c: mut Compiler, op: byte, a: Ty, v: signed long, signed: byte) -> bool {
+    // Identity operations
+    if (op == 49 || op == 50 || op == 55 || op == 56 || op == 58 || op == 59) && v == 0 {
+        note(c, "opt: eliminated identity op with 0");
+        ret true;
+    }
+    if (op == 51 || op == 52) && v == 1 {
+        note(c, "opt: eliminated identity op with 1");
+        ret true;
+    }
+    // Multiply/and by 0, mod by 1 -> 0
+    if ((op == 51 || op == 54) && v == 0) || (op == 53 && v == 1) {
+        emit_mov_r64_imm(c, 0, 0);
+        note(c, "opt: expression folded to 0");
+        ret true;
+    }
+    // Power-of-2 strength reduction (using Kind's non-negative range proof for `/` and `%`!)
+    save p2 = pow2_shift(v);
+    if p2 < 64 {
+        if op == 51 { // * 2^k -> shl rax, k
+            emit_shift_rax_imm(c, 58, p2, 0);
+            note(c, "opt: power-of-2 multiply replaced with shl");
+            ret true;
+        }
+        if op == 52 && a.lo >= 0 { // / 2^k -> shr rax, k (proven non-negative!)
+            emit_shift_rax_imm(c, 59, p2, 0);
+            note(c, "opt: power-of-2 division replaced with shr (proven non-negative)");
+            ret true;
+        }
+        if op == 53 && a.lo >= 0 && v >= 1 && v <= 2147483647 { // % 2^k -> and rax, 2^k - 1
+            emit_alu_rax_imm(c, 4, v - 1);
+            note(c, "opt: power-of-2 modulo replaced with and (proven non-negative)");
+            ret true;
+        }
+    }
+    // Immediate shifts
+    if (op == 58 || op == 59) && v >= 0 && v < 64 {
+        save sh: byte in 0..64 = (v & 63) as byte;
+        emit_shift_rax_imm(c, op, sh, signed);
+        ret true;
+    }
+    // Immediate ALU (+ - & | ^)
+    if fits_i32(v) {
+        if op == 49 { emit_alu_rax_imm(c, 0, v); ret true; }
+        if op == 50 { emit_alu_rax_imm(c, 5, v); ret true; }
+        if op == 54 { emit_alu_rax_imm(c, 4, v); ret true; }
+        if op == 55 { emit_alu_rax_imm(c, 1, v); ret true; }
+        if op == 56 { emit_alu_rax_imm(c, 6, v); ret true; }
+    }
+    ret false;
+}
+
+// Check if the next token is a standalone INT literal (not followed by higher-precedence ops)
+// op_prec: 1=(* / %), 2=(+ -), 3=(<< >>), 4=(&), 5=(^), 6=(|), 7=(cmp)
+fn is_standalone_int_at(c: Compiler, op_prec: byte) -> bool {
+    if peek_kind(c) != 2 { ret false; }
+    save nx: byte = peek_kind_at(c, 1);
+    // Always reject if followed by postfix/cast
+    if nx == 34 || nx == 39 || nx == 24 { ret false; } // [ . as
+    if op_prec >= 2 && (nx == 51 || nx == 52 || nx == 53) { ret false; } // * / %
+    if op_prec >= 3 && (nx == 49 || nx == 50) { ret false; } // + -
+    if op_prec >= 4 && (nx == 58 || nx == 59) { ret false; } // << >>
+    if op_prec >= 5 && nx == 54 { ret false; } // &
+    if op_prec >= 6 && nx == 56 { ret false; } // ^
+    if op_prec >= 7 && nx == 55 { ret false; } // |
+    ret true;
+}
+
+// Callee-saved register table: 0->rbx(3), 1->r12(12), 2->r13(13), 3->r14(14)
+fn alloc_callee_reg(c: mut Compiler) -> byte in 0..16 {
+    save rc = c.reg_count;
+    if rc == 0 { c.reg_count = 1; ret 3; }
+    if rc == 1 { c.reg_count = 2; ret 12; }
+    if rc == 2 { c.reg_count = 3; ret 13; }
+    if rc == 3 { c.reg_count = 4; ret 14; }
+    ret 0;
+}
+
+fn emit_fn_save_regs(c: mut Compiler) {
+    // Save rbx, r12, r13, r14 into slots 0..3 ([rbp - 8]..[rbp - 32])
+    emit_store_slot(c, 0, 3);
+    emit_store_slot(c, 1, 12);
+    emit_store_slot(c, 2, 13);
+    emit_store_slot(c, 3, 14);
+}
+
+fn emit_fn_restore_regs(c: mut Compiler) {
+    emit_load_slot(c, 3, 0);
+    emit_load_slot(c, 12, 1);
+    emit_load_slot(c, 13, 2);
+    emit_load_slot(c, 14, 3);
+}

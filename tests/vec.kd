@@ -1,0 +1,19 @@
+import "../std/vec.kd";
+
+test "vecb push/get" {
+    save mut v: VecByte = vecb_new();
+    assert vecb_len(v) == 0;
+    assert vecb_push(v, 7);
+    assert vecb_push(v, 9);
+    assert vecb_len(v) == 2;
+    assert vecb_get(v, 0) == 7;
+    assert vecb_get(v, 1) == 9;
+    assert vecb_get(v, 5) == 0;
+    vecb_clear(v);
+    assert vecb_len(v) == 0;
+    for i in 0..300 {
+        save _p: bool = vecb_push(v, 1);
+    }
+    assert vecb_len(v) == 256;
+    assert !vecb_push(v, 1);
+}

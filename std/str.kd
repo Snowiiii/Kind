@@ -1,0 +1,111 @@
+// ===================== std/str.kd =====================
+// Byte-string helpers (bounds proven at compile time). Depends on std/ascii.kd and std/mem.kd.
+
+enum ParseSignedResult {
+    Err,
+    Ok(signed long),
+}
+
+// Saturating-to-zero subtraction with a proven result range.
+fn str_sub(a: long, b: long) -> long in 0..1073741824 {
+    if a < 1073741824 && b < 1073741824 {
+        save d: signed long = (a as signed long) - (b as signed long);
+        if d >= 0 && d < 1073741824 { ret d as long; }
+    }
+    ret 0;
+}
+
+fn str_ends_with(buf: [byte; ..], suffix: [byte; ..]) -> bool {
+    if len(buf) < len(suffix) || len(buf) > 1073741823 { ret false; }
+    save off = str_sub(len(buf), len(suffix));
+    for i in 0..len(suffix) {
+        save idx: long = off + i;
+        if idx < len(buf) {
+            if buf[idx] != suffix[i] { ret false; }
+        }
+    }
+    ret true;
+}
+
+fn str_count_byte(buf: [byte; ..], needle: byte) -> long {
+    save mut n: long in 0..1048577 = 0;
+    for i in 0..len(buf) {
+        if buf[i] == needle && n < 1048576 { n = n + 1; }
+    }
+    ret n;
+}
+
+fn str_find(hay: [byte; ..], needle: [byte; 1..]) -> ByteIndex {
+    if len(hay) < len(needle) || len(hay) > 1073741823 { ret ByteIndex::NotFound; }
+    save last = str_sub(len(hay), len(needle));
+    for i in 0..last + 1 {
+        save mut j: long = 0;
+        save mut ok: bool = true;
+        while j < len(needle) {
+            save idx: long = i + j;
+            if idx >= len(hay) { ok = false; break; }
+            if hay[idx] != needle[j] { ok = false; break; }
+            j = j + 1;
+        }
+        if ok { ret ByteIndex::At(i); }
+    }
+    ret ByteIndex::NotFound;
+}
+
+fn str_to_upper(buf: mut [byte; ..]) {
+    for i in 0..len(buf) {
+        save b: byte = buf[i];
+        if b >= 'a' && b <= 'z' { buf[i] = b - 32; }
+    }
+}
+
+fn str_to_lower(buf: mut [byte; ..]) {
+    for i in 0..len(buf) {
+        save b: byte = buf[i];
+        if b >= 'A' && b <= 'Z' { buf[i] = b + 32; }
+    }
+}
+
+fn parse_signed(s: [byte; ..]) -> ParseSignedResult {
+    if len(s) == 0 { ret ParseSignedResult::Err; }
+    save z: long in 0..1 = 0;
+    save one: long in 1..2 = 1;
+    if z < len(s) && one < len(s) {
+        if s[z] == '-' {
+            match parse_long(s[one..len(s)]) {
+                ParseLongResult::Err => { ret ParseSignedResult::Err; }
+                ParseLongResult::Ok(v) => {
+                    if v > 4000000000000000000 { ret ParseSignedResult::Err; }
+                    save sv: signed long = v as signed long;
+                    ret ParseSignedResult::Ok(-sv);
+                }
+            }
+        }
+    }
+    match parse_long(s) {
+        ParseLongResult::Err => { ret ParseSignedResult::Err; }
+        ParseLongResult::Ok(v) => {
+            if v > 4000000000000000000 { ret ParseSignedResult::Err; }
+            ret ParseSignedResult::Ok(v as signed long);
+        }
+    }
+}
+
+// Writes decimal digits of v into out; returns the number of bytes written (0 if out is too small).
+fn fmt_long(out: mut [byte; ..], v: long) -> long {
+    save mut tmp: [byte; 20] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    save mut n: long in 0..21 = 0;
+    save mut x: long = v;
+    while n < 20 {
+        tmp[n] = '0' + (x % 10) as byte;
+        n = n + 1;
+        x = x / 10;
+        if x == 0 { break; }
+    }
+    if len(out) < n { ret 0; }
+    for i in 0..n {
+        save src: long = str_sub(str_sub(n, 1), i);
+        if src < 20 && i < len(out) { out[i] = tmp[src]; }
+    }
+    ret n;
+}

@@ -1,0 +1,372 @@
+// ===================== Lexer =====================
+
+fn push_tok(c: mut Compiler, kind: byte, start: long, slen: long, val: long, fval: inf nan double, line: long, col: long) {
+    save n = c.tok_len;
+    if n < 262144 {
+        c.toks[n] = Tok { kind: kind, start: start, len: slen, val: val, fval: fval, line: line, col: col };
+        c.tok_len = n + 1;
+    } else {
+        fail("too many tokens");
+        exit 1;
+    }
+}
+
+fn src_at(src: [byte; ..], idx: long) -> byte {
+    if idx < len(src) {
+        ret src[idx];
+    }
+    ret 0;
+}
+
+fn digit_f64(ch: byte) -> inf nan double {
+    if ch == '1' { ret 1.0; }
+    if ch == '2' { ret 2.0; }
+    if ch == '3' { ret 3.0; }
+    if ch == '4' { ret 4.0; }
+    if ch == '5' { ret 5.0; }
+    if ch == '6' { ret 6.0; }
+    if ch == '7' { ret 7.0; }
+    if ch == '8' { ret 8.0; }
+    if ch == '9' { ret 9.0; }
+    ret 0.0;
+}
+
+fn emit_utf8_cp(c: mut Compiler, cp: long) {
+    if cp < 128 {
+        emit_robyte(c, (cp & 0x7F) as byte);
+    } else if cp < 2048 {
+        emit_robyte(c, (0xC0 | ((cp >> 6) & 0x1F)) as byte);
+        emit_robyte(c, (0x80 | (cp & 0x3F)) as byte);
+    } else if cp < 65536 {
+        emit_robyte(c, (0xE0 | ((cp >> 12) & 0x0F)) as byte);
+        emit_robyte(c, (0x80 | ((cp >> 6) & 0x3F)) as byte);
+        emit_robyte(c, (0x80 | (cp & 0x3F)) as byte);
+    } else if cp <= 0x10FFFF {
+        emit_robyte(c, (0xF0 | ((cp >> 18) & 0x07)) as byte);
+        emit_robyte(c, (0x80 | ((cp >> 12) & 0x3F)) as byte);
+        emit_robyte(c, (0x80 | ((cp >> 6) & 0x3F)) as byte);
+        emit_robyte(c, (0x80 | (cp & 0x3F)) as byte);
+    } else {
+        fail("invalid unicode escape");
+        exit 1;
+    }
+}
+
+fn lex(c: mut Compiler) {
+    save src: [byte; ..] = c.src;
+    save mut i: long = 0;
+    save mut line: long in 1..1048576 = 1;
+    save mut line_start: long = 0;
+    while i < len(src) {
+        save b: byte = src[i];
+        // Whitespace
+        if b == '\n' {
+            i = i + 1;
+            if line < 1048575 { line = line + 1; }
+            line_start = i;
+            continue;
+        }
+        if b == ' ' || b == '\t' || b == '\r' {
+            i = i + 1;
+            continue;
+        }
+        save col: long = sub_u(i, line_start) + 1;
+        // Line comment //
+        if b == '/' && src_at(src, i + 1) == '/' {
+            i = i + 2;
+            while i < len(src) {
+                if src[i] == '\n' { break; }
+                i = i + 1;
+            }
+            continue;
+        }
+        // Identifier or keyword
+        if is_alpha(b) {
+            save start = i;
+            i = i + 1;
+            while i < len(src) {
+                if !is_alnum(src[i]) { break; }
+                i = i + 1;
+            }
+            save slen: long = sub_u(i, start);
+            save mut k: byte = 1;
+            save mut v: long = 0;
+            if span_eq_str(src, start, slen, "fn") { k = 10; }
+            else if span_eq_str(src, start, slen, "struct") { k = 11; }
+            else if span_eq_str(src, start, slen, "save") { k = 12; }
+            else if span_eq_str(src, start, slen, "mut") { k = 13; }
+            else if span_eq_str(src, start, slen, "ret") { k = 14; }
+            else if span_eq_str(src, start, slen, "exit") { k = 15; }
+            else if span_eq_str(src, start, slen, "if") { k = 16; }
+            else if span_eq_str(src, start, slen, "else") { k = 17; }
+            else if span_eq_str(src, start, slen, "while") { k = 18; }
+            else if span_eq_str(src, start, slen, "break") { k = 19; }
+            else if span_eq_str(src, start, slen, "continue") { k = 20; }
+            else if span_eq_str(src, start, slen, "true") { k = 21; v = 1; }
+            else if span_eq_str(src, start, slen, "false") { k = 22; v = 0; }
+            else if span_eq_str(src, start, slen, "in") { k = 23; }
+            else if span_eq_str(src, start, slen, "as") { k = 24; }
+            else if span_eq_str(src, start, slen, "nonzero") { k = 25; }
+            else if span_eq_str(src, start, slen, "ascii") { k = 27; }
+            else if span_eq_str(src, start, slen, "utf8") { k = 28; }
+            else if span_eq_str(src, start, slen, "enum") { k = 63; }
+            else if span_eq_str(src, start, slen, "match") { k = 64; }
+            else if span_eq_str(src, start, slen, "requires") { k = 67; }
+            else if span_eq_str(src, start, slen, "for") { k = 68; }
+            else if span_eq_str(src, start, slen, "test") { k = 69; }
+            else if span_eq_str(src, start, slen, "assert") { k = 70; }
+            // Type names: val = bits (8/16/32/64); 512=bool; 768=float(32); 832=double(64)
+            else if span_eq_str(src, start, slen, "byte") { k = 29; v = 8; }
+            else if span_eq_str(src, start, slen, "short") { k = 29; v = 16; }
+            else if span_eq_str(src, start, slen, "int") { k = 29; v = 32; }
+            else if span_eq_str(src, start, slen, "long") { k = 29; v = 64; }
+            else if span_eq_str(src, start, slen, "bool") { k = 29; v = 512; }
+            else if span_eq_str(src, start, slen, "float") { k = 29; v = 768; }
+            else if span_eq_str(src, start, slen, "double") { k = 29; v = 832; }
+            push_tok(c, k, start, slen, v, 0.0, line, col);
+            continue;
+        }
+        // Number literal (decimal int, float, 0x hex, 0b binary)
+        if is_digit(b) {
+            save start = i;
+            save mut val: long = 0;
+            if b == '0' && i + 1 < len(src) {
+                save nx: byte = src_at(src, i + 1);
+                if nx == 'x' || nx == 'X' {
+                    i = i + 2;
+                    while i < len(src) {
+                        save ch: byte = src[i];
+                        if ch == '_' { i = i + 1; continue; }
+                        if !is_hex(ch) { break; }
+                        val = ((val & 0x0FFFFFFFFFFFFFFF) << 4) | hex_val(ch);
+                        i = i + 1;
+                    }
+                    push_tok(c, 2, start, 0, val, 0.0, line, col);
+                    continue;
+                }
+                if nx == 'b' || nx == 'B' {
+                    i = i + 2;
+                    while i < len(src) {
+                        save ch: byte = src[i];
+                        if ch == '_' { i = i + 1; continue; }
+                        if ch != '0' && ch != '1' { break; }
+                        val = ((val & 0x7FFFFFFFFFFFFFFF) << 1) | hex_val(ch);
+                        i = i + 1;
+                    }
+                    push_tok(c, 2, start, 0, val, 0.0, line, col);
+                    continue;
+                }
+            }
+            save mut fv: inf nan double = 0.0;
+            while i < len(src) {
+                save ch: byte = src[i];
+                if !is_digit(ch) { break; }
+                if val <= 922337203685477579 {
+                    val = val * 10 + hex_val(ch);
+                } else if val == 922337203685477580 && ch >= '0' && ch <= '7' {
+                    save dv: long in 0..8 = (ch - '0') as long;
+                    val = 9223372036854775800 + dv;
+                }
+                fv = fv * 10.0 + digit_f64(ch);
+                i = i + 1;
+            }
+            // Check for float decimal point `1.5` (but NOT range `1..5`)
+            if i < len(src) && i + 1 < len(src) && src_at(src, i) == '.' && is_digit(src_at(src, i + 1)) {
+                i = i + 1; // skip '.'
+                save mut scale: inf nan double = 0.1;
+                while i < len(src) {
+                    save ch: byte = src[i];
+                    if !is_digit(ch) { break; }
+                    fv = fv + digit_f64(ch) * scale;
+                    scale = scale * 0.1;
+                    i = i + 1;
+                }
+                if fv - fv != 0.0 {
+                    fail("float literal is not finite");
+                    exit 1;
+                }
+                push_tok(c, 4, start, 0, bits(fv), fv, line, col);
+                continue;
+            }
+            push_tok(c, 2, start, 0, val, fv, line, col);
+            continue;
+        }
+        // Char literal 'x'
+        if b == '\'' {
+            save start = i;
+            i = i + 1;
+            save mut ch: byte = 0;
+            if i < len(src) {
+                if src[i] == '\\' && i + 1 < len(src) {
+                    save esc: byte = src_at(src, i + 1);
+                    if esc == 'n' { ch = 10; }
+                    else if esc == 't' { ch = 9; }
+                    else if esc == 'r' { ch = 13; }
+                    else if esc == '0' { ch = 0; }
+                    else if esc == '\\' { ch = 92; }
+                    else if esc == '\'' { ch = 39; }
+                    else { fail("unknown char escape"); exit 1; }
+                    i = i + 2;
+                } else {
+                    ch = src[i];
+                    if ch >= 128 { fail("char literal must be ascii"); exit 1; }
+                    i = i + 1;
+                }
+            }
+            if i < len(src) && src[i] == '\'' {
+                i = i + 1;
+            } else {
+                fail("unterminated char literal");
+                exit 1;
+            }
+            push_tok(c, 2, start, 0, ch as long, 0.0, line, col);
+            continue;
+        }
+        // String literal "..." -> decoded straight into rodata; tok.val = 1 if utf8, 0 if ascii
+        if b == '"' {
+            save ro_start = c.rodata_len;
+            save mut is_utf8: long = 0;
+            i = i + 1;
+            while i < len(src) {
+                save ch: byte = src[i];
+                if ch == '"' {
+                    i = i + 1;
+                    break;
+                }
+                if ch == '\\' && i + 1 < len(src) {
+                    save esc: byte = src_at(src, i + 1);
+                    if esc == 'n' { emit_robyte(c, 10); i = i + 2; }
+                    else if esc == 't' { emit_robyte(c, 9); i = i + 2; }
+                    else if esc == 'r' { emit_robyte(c, 13); i = i + 2; }
+                    else if esc == '0' { emit_robyte(c, 0); i = i + 2; }
+                    else if esc == '\\' { emit_robyte(c, 92); i = i + 2; }
+                    else if esc == '"' { emit_robyte(c, 34); i = i + 2; }
+                    else if esc == 'u' && src_at(src, i + 2) == '{' {
+                        i = i + 3;
+                        save mut cp: long = 0;
+                        while i < len(src) && src[i] != '}' {
+                            cp = ((cp & 0x0FFFFFFF) << 4) | hex_val(src[i]);
+                            i = i + 1;
+                        }
+                        if i < len(src) && src[i] == '}' { i = i + 1; }
+                        if cp >= 128 { is_utf8 = 1; }
+                        emit_utf8_cp(c, cp);
+                    }
+                    else { fail("unknown string escape"); exit 1; }
+                } else {
+                    if ch >= 128 { is_utf8 = 1; }
+                    emit_robyte(c, ch);
+                    i = i + 1;
+                }
+            }
+            save ro_end = c.rodata_len;
+            save ro_len: long = sub_u(ro_end, ro_start);
+            push_tok(c, 3, ro_start, ro_len, is_utf8, 0.0, line, col);
+            continue;
+        }
+        // Two-char operators
+        if i + 1 < len(src) {
+            save nx: byte = src_at(src, i + 1);
+            save mut two: byte = 0;
+            if b == '.' && nx == '.' { two = 40; }
+            else if b == '-' && nx == '>' { two = 41; }
+            else if b == '=' && nx == '=' { two = 43; }
+            else if b == '!' && nx == '=' { two = 44; }
+            else if b == '<' && nx == '=' { two = 46; }
+            else if b == '>' && nx == '=' { two = 48; }
+            else if b == '<' && nx == '<' { two = 58; }
+            else if b == '>' && nx == '>' { two = 59; }
+            else if b == '&' && nx == '&' { two = 60; }
+            else if b == '|' && nx == '|' { two = 61; }
+            else if b == ':' && nx == ':' { two = 65; }
+            else if b == '=' && nx == '>' { two = 66; }
+            if two != 0 {
+                push_tok(c, two, i, 2, 0, 0.0, line, col);
+                i = i + 2;
+                continue;
+            }
+        }
+        // Single-char operators & punctuation
+        save mut one: byte = 0;
+        if b == '(' { one = 30; }
+        else if b == ')' { one = 31; }
+        else if b == '{' { one = 32; }
+        else if b == '}' { one = 33; }
+        else if b == '[' { one = 34; }
+        else if b == ']' { one = 35; }
+        else if b == ';' { one = 36; }
+        else if b == ',' { one = 37; }
+        else if b == ':' { one = 38; }
+        else if b == '.' { one = 39; }
+        else if b == '=' { one = 42; }
+        else if b == '<' { one = 45; }
+        else if b == '>' { one = 47; }
+        else if b == '+' { one = 49; }
+        else if b == '-' { one = 50; }
+        else if b == '*' { one = 51; }
+        else if b == '/' { one = 52; }
+        else if b == '%' { one = 53; }
+        else if b == '&' { one = 54; }
+        else if b == '|' { one = 55; }
+        else if b == '^' { one = 56; }
+        else if b == '~' { one = 57; }
+        else if b == '!' { one = 62; }
+        if one != 0 {
+            push_tok(c, one, i, 1, 0, 0.0, line, col);
+            i = i + 1;
+            continue;
+        }
+        fail("unexpected character in source");
+        exit 1;
+    }
+    push_tok(c, 0, 0, 0, 0, 0.0, line, 1); // EOF
+}
+
+// ===================== Token Cursor Helpers =====================
+
+fn peek_kind(c: Compiler) -> byte {
+    save p = c.pos;
+    if p < 262144 {
+        ret c.toks[p].kind;
+    }
+    ret 0;
+}
+
+fn peek_tok(c: Compiler) -> Tok {
+    save p = c.pos;
+    if p < 262144 {
+        ret c.toks[p];
+    }
+    ret Tok { kind: 0, start: 0, len: 0, val: 0, fval: 0.0, line: 0, col: 0 };
+}
+
+fn peek_kind_at(c: Compiler, offset: long) -> byte {
+    save p = c.pos;
+    if p < 262100 && offset < 32 {
+        ret c.toks[p + offset].kind;
+    }
+    ret 0;
+}
+
+fn eat(c: mut Compiler, kind: byte) -> bool {
+    if peek_kind(c) == kind {
+        save p = c.pos;
+        if p < 262143 { c.pos = p + 1; }
+        ret true;
+    }
+    ret false;
+}
+
+fn expect(c: mut Compiler, kind: byte, msg: ascii[..]) {
+    if !eat(c, kind) {
+        fail_at(c, msg);
+    }
+}
+
+fn expect_ident(c: mut Compiler) -> Tok {
+    save t: Tok = peek_tok(c);
+    if t.kind != 1 { fail_at(c, "expected identifier"); }
+    save p = c.pos;
+    if p < 262143 { c.pos = p + 1; }
+    ret t;
+}

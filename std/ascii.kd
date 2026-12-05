@@ -1,0 +1,47 @@
+// ===================== std/ascii.kd =====================
+// ASCII character classification and decimal parsing.
+
+enum ParseLongResult {
+    Err,
+    Ok(long),
+}
+
+fn is_digit(b: byte) -> bool {
+    ret b >= '0' && b <= '9';
+}
+
+fn is_alpha(b: byte) -> bool {
+    ret (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_';
+}
+
+fn is_alnum(b: byte) -> bool {
+    ret is_alpha(b) || is_digit(b);
+}
+
+fn is_hex(b: byte) -> bool {
+    ret is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
+}
+
+fn is_space(b: byte) -> bool {
+    ret b == ' ' || b == '\t' || b == '\n' || b == '\r';
+}
+
+fn hex_val(b: byte) -> long in 0..16 {
+    if b >= '0' && b <= '9' { ret (b - '0') as long; }
+    if b >= 'a' && b <= 'f' { ret ((b - 'a') + 10) as long; }
+    if b >= 'A' && b <= 'F' { ret ((b - 'A') + 10) as long; }
+    ret 0;
+}
+
+fn parse_long(s: [byte; ..]) -> ParseLongResult {
+    if len(s) == 0 { ret ParseLongResult::Err; }
+    save mut val: long = 0;
+    for i in 0..len(s) {
+        save b: byte = s[i];
+        if b < '0' || b > '9' { ret ParseLongResult::Err; }
+        save d: long in 0..10 = (b - '0') as long;
+        if val > 900000000000000000 { ret ParseLongResult::Err; }
+        val = val * 10 + d;
+    }
+    ret ParseLongResult::Ok(val);
+}

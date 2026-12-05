@@ -1,0 +1,19 @@
+import "../std/math.kd";
+import "../std/sort.kd";
+
+test "isqrt / pow_long" {
+    assert isqrt(0) == 0;
+    assert isqrt(99) == 9;
+    assert isqrt(100) == 10;
+    assert pow_long(2, 10) == 1024;
+    assert pow_long(10, 0) == 1;
+}
+
+test "sort_long" {
+    save mut a: [long; 5] = [5, 2, 9, 1, 7];
+    assert !is_sorted_long(a);
+    sort_long(a);
+    assert is_sorted_long(a);
+    assert a[0] == 1;
+    assert a[4] == 9;
+}

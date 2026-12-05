@@ -1,0 +1,597 @@
+// ===================== Tier 1: Structured HIR Optimizer =====================
+// Whole-function passes on Structured Proof IR (HIR):
+//   1. Function Inlining (single-expression / small leaf callees)
+//   2. SROA (Scalar Replacement of Aggregates: eliminates non-escaping structs)
+//   3. Constant Propagation, Algebraic Simplification & Dead-Branch Removal
+//   4. Bounded `for`-loop compile-time evaluation (for small constant loops)
+//   5. Effect inference (purity) over the call graph, used for dead-call elimination
+
+fn hir_clone_subst(h: mut HirCtx, nid: long in 0..16384, arg_start: long, arg_cnt: long) -> long in 0..16384 {
+    if nid == 0 || h.aborted == 1 { ret 0; }
+    save nd: HNode = h.nodes[nid];
+    match nd.op {
+        HOp::VarRead => {
+            save va: long = nd.a;
+            if va < arg_cnt && va < 16384 && arg_start < 16384 {
+                save li: long = arg_start + va;
+                if li < 16384 {
+                    save res: long = h.lists[li];
+                    if res < 16384 { ret res; }
+                }
+            }
+            ret nid;
+        }
+        HOp::ConstInt => {
+            ret hir_node(h, HOp::ConstInt, 0, nd.ty_id, 0, 0, 0, 0, nd.imm);
+        }
+        HOp::BinOp => {
+            save mut na: long in 0..16384 = 0;
+            save nda: long = nd.a;
+            if nda < 16384 { na = hir_clone_subst(h, nda, arg_start, arg_cnt); }
+            save mut nb: long in 0..16384 = 0;
+            save ndb: long = nd.b;
+            if ndb < 16384 { nb = hir_clone_subst(h, ndb, arg_start, arg_cnt); }
+            ret hir_node(h, HOp::BinOp, nd.op_code, nd.ty_id, na, nb, 0, 0, 0);
+        }
+        HOp::Cmp => {
+            save mut na: long in 0..16384 = 0;
+            save nda: long = nd.a;
+            if nda < 16384 { na = hir_clone_subst(h, nda, arg_start, arg_cnt); }
+            save mut nb: long in 0..16384 = 0;
+            save ndb: long = nd.b;
+            if ndb < 16384 { nb = hir_clone_subst(h, ndb, arg_start, arg_cnt); }
+            ret hir_node(h, HOp::Cmp, nd.op_code, nd.ty_id, na, nb, 0, 0, 0);
+        }
+        HOp::LogicAnd => {
+            save mut na: long in 0..16384 = 0;
+            save nda: long = nd.a;
+            if nda < 16384 { na = hir_clone_subst(h, nda, arg_start, arg_cnt); }
+            save mut nb: long in 0..16384 = 0;
+            save ndb: long = nd.b;
+            if ndb < 16384 { nb = hir_clone_subst(h, ndb, arg_start, arg_cnt); }
+            ret hir_node(h, HOp::LogicAnd, 60, nd.ty_id, na, nb, 0, 0, 0);
+        }
+        HOp::LogicOr => {
+            save mut na: long in 0..16384 = 0;
+            save nda: long = nd.a;
+            if nda < 16384 { na = hir_clone_subst(h, nda, arg_start, arg_cnt); }
+            save mut nb: long in 0..16384 = 0;
+            save ndb: long = nd.b;
+            if ndb < 16384 { nb = hir_clone_subst(h, ndb, arg_start, arg_cnt); }
+            ret hir_node(h, HOp::LogicOr, 61, nd.ty_id, na, nb, 0, 0, 0);
+        }
+        HOp::Unary => {
+            save mut na: long in 0..16384 = 0;
+            save nda: long = nd.a;
+            if nda < 16384 { na = hir_clone_subst(h, nda, arg_start, arg_cnt); }
+            ret hir_node(h, HOp::Unary, nd.op_code, nd.ty_id, na, 0, 0, 0, 0);
+        }
+        HOp::Field => {
+            save mut na: long in 0..16384 = 0;
+            save nda: long = nd.a;
+            if nda < 16384 { na = hir_clone_subst(h, nda, arg_start, arg_cnt); }
+            ret hir_node(h, HOp::Field, 0, nd.ty_id, na, nd.b, nd.c, 0, 0);
+        }
+        _ => { ret nid; }
+    }
+}
+
+// Check if a callee HIR function is a single `ret <expr>;` (safe & profitable to inline!)
+fn hir_single_ret_expr(h: HirCtx, callee_fid: long in 0..512) -> long in 0..16384 {
+    if h.fns[callee_fid].valid == 0 { ret 0; }
+    if h.fns[callee_fid].has_loops == 1 || h.fns[callee_fid].has_calls == 1 { ret 0; }
+    if h.fns[callee_fid].node_count > 24 { ret 0; }
+    save root: long in 0..16384 = h.fns[callee_fid].root;
+    if h.nodes[root].op != HOp::Seq || h.nodes[root].c != 1 { ret 0; }
+    save ls: long = h.nodes[root].b;
+    if ls >= 16384 { ret 0; }
+    save st: long = h.lists[ls];
+    if st >= 16384 || h.nodes[st].op != HOp::Ret { ret 0; }
+    save rv: long = h.nodes[st].a;
+    if rv > 0 && rv < 16384 { ret rv; }
+    ret 0;
+}
+
+// Evaluate a constant binary integer op at compile time
+fn hir_eval_binop(op: byte, a: signed long, b: signed long, ok: mut [byte; 2..3]) -> signed long {
+    ok[0] = 0;
+    if a < -4000000000000000000 || a > 4000000000000000000 { ret 0; }
+    if b < -4000000000000000000 || b > 4000000000000000000 { ret 0; }
+    if op == 49 { ok[0] = 1; ret a + b; }
+    if op == 50 { ok[0] = 1; ret a - b; }
+    if op == 51 {
+        if a >= -2000000000 && a <= 2000000000 && b >= -2000000000 && b <= 2000000000 {
+            ok[0] = 1; ret a * b;
+        }
+        ret 0;
+    }
+    if op == 52 && b > 0 && a >= 0 { ok[0] = 1; ret a / b; }
+    if op == 53 && b > 0 && a >= 0 { ok[0] = 1; ret a % b; }
+    if op == 54 && a >= 0 && b >= 0 { ok[0] = 1; ret ((a as long) & (b as long)) as signed long; }
+    if op == 55 && a >= 0 && b >= 0 { ok[0] = 1; ret ((a as long) | (b as long)) as signed long; }
+    if op == 56 && a >= 0 && b >= 0 { ok[0] = 1; ret ((a as long) ^ (b as long)) as signed long; }
+    if op == 58 && a >= 0 && a < 1000000000 && b >= 0 && b < 32 {
+        ok[0] = 1; ret ((a as long) << (b as long)) as signed long;
+    }
+    if op == 59 && a >= 0 && b >= 0 && b < 63 {
+        ok[0] = 1; ret ((a as long) >> (b as long)) as signed long;
+    }
+    ret 0;
+}
+
+// Optimize an expression node in-place (inlining + SROA + constant/algebraic folding)
+fn hir_opt_expr(c: mut Compiler, h: mut HirCtx, self_fid: long in 0..512, nid: long in 0..16384,
+                var_struct: [long; 64..65], var_has_const: [byte; 64..65], var_const: [signed long; 64..65]) -> long in 0..16384 {
+    if nid == 0 || h.aborted == 1 { ret 0; }
+    save nd: HNode = h.nodes[nid];
+    save nda: long = nd.a;
+    save ndb: long = nd.b;
+    save ndc: long = nd.c;
+    match nd.op {
+        HOp::ConstInt => { ret nid; }
+        HOp::VarRead => {
+            if nda < 64 && var_has_const[nda] == 1 {
+                ret hir_node(h, HOp::ConstInt, 0, nd.ty_id, 0, 0, 0, 0, var_const[nda]);
+            }
+            ret nid;
+        }
+        HOp::Call => {
+            // Optimize all argument nodes first
+            save ls: long = ndb;
+            save ac: long = ndc;
+            if ls < 16384 {
+                for ai in 0..ac {
+                    if ai < 64 {
+                        save li: long = ls + ai;
+                        if li < 16384 {
+                            save an: long = h.lists[li];
+                            if an < 16384 {
+                                h.lists[li] = hir_opt_expr(c, h, self_fid, an, var_struct, var_has_const, var_const);
+                            }
+                        }
+                    }
+                }
+            }
+            // Inline single-return callee!
+            if nda < 512 && nda != self_fid {
+                save ret_expr: long in 0..16384 = hir_single_ret_expr(h, nda);
+                if ret_expr > 0 {
+                    save inlined: long in 0..16384 = hir_clone_subst(h, ret_expr, ls, ac);
+                    note(c, "hir-opt: inlined function call");
+                    ret hir_opt_expr(c, h, self_fid, inlined, var_struct, var_has_const, var_const);
+                }
+            }
+            ret nid;
+        }
+        HOp::StructLit => {
+            save ls: long = ndb;
+            save fc: long = ndc;
+            if ls < 16384 {
+                for fi in 0..fc {
+                    if fi < 64 {
+                        save li: long = ls + fi;
+                        if li < 16384 {
+                            save fnid: long = h.lists[li];
+                            if fnid < 16384 {
+                                h.lists[li] = hir_opt_expr(c, h, self_fid, fnid, var_struct, var_has_const, var_const);
+                            }
+                        }
+                    }
+                }
+            }
+            ret nid;
+        }
+        HOp::Field => {
+            save mut base: long in 0..16384 = 0;
+            if nda < 16384 {
+                base = hir_opt_expr(c, h, self_fid, nda, var_struct, var_has_const, var_const);
+            }
+            h.nodes[nid].a = base;
+            // SROA: Field(StructLit(...), fidx) -> field initializer node directly!
+            save mut slit: long in 0..16384 = 0;
+            if h.nodes[base].op == HOp::StructLit {
+                slit = base;
+            } else if h.nodes[base].op == HOp::VarRead {
+                save bvi: long = h.nodes[base].a;
+                if bvi < 64 {
+                    save vs: long = var_struct[bvi];
+                    if vs > 0 && vs < 16384 { slit = vs; }
+                }
+            }
+            if slit > 0 {
+                save ls: long = h.nodes[slit].b;
+                save fc: long = h.nodes[slit].c;
+                if ndb < fc && ndb < 64 && ls < 16384 {
+                    save li: long = ls + ndb;
+                    if li < 16384 {
+                        save fval: long = h.lists[li];
+                        if fval < 16384 {
+                            note(c, "hir-opt: SROA replaced struct field access with scalar");
+                            ret hir_opt_expr(c, h, self_fid, fval, var_struct, var_has_const, var_const);
+                        }
+                    }
+                }
+            }
+            ret nid;
+        }
+        HOp::Unary => {
+            save mut sub: long in 0..16384 = 0;
+            if nda < 16384 {
+                sub = hir_opt_expr(c, h, self_fid, nda, var_struct, var_has_const, var_const);
+            }
+            h.nodes[nid].a = sub;
+            if h.nodes[sub].op == HOp::ConstInt {
+                save v: signed long = h.nodes[sub].imm;
+                if nd.op_code == 50 && v > -9223372036854775807 {
+                    ret hir_node(h, HOp::ConstInt, 0, nd.ty_id, 0, 0, 0, 0, -v);
+                }
+                if nd.op_code == 62 {
+                    save mut nv: signed long = 0;
+                    if v == 0 { nv = 1; }
+                    ret hir_node(h, HOp::ConstInt, 0, nd.ty_id, 0, 0, 0, 0, nv);
+                }
+            }
+            ret nid;
+        }
+        HOp::BinOp => {
+            save mut la: long in 0..16384 = 0;
+            save mut rb: long in 0..16384 = 0;
+            if nda < 16384 { la = hir_opt_expr(c, h, self_fid, nda, var_struct, var_has_const, var_const); }
+            if ndb < 16384 { rb = hir_opt_expr(c, h, self_fid, ndb, var_struct, var_has_const, var_const); }
+            h.nodes[nid].a = la;
+            h.nodes[nid].b = rb;
+            // Constant folding
+            if h.nodes[la].op == HOp::ConstInt && h.nodes[rb].op == HOp::ConstInt {
+                save ok: mut [byte; 2..3] = alloc(byte, 2);
+                save cv: signed long = hir_eval_binop(nd.op_code, h.nodes[la].imm, h.nodes[rb].imm, ok);
+                if ok[0] == 1 {
+                    ret hir_node(h, HOp::ConstInt, 0, nd.ty_id, 0, 0, 0, 0, cv);
+                }
+            }
+            // Algebraic identities
+            if h.nodes[rb].op == HOp::ConstInt {
+                save rv: signed long = h.nodes[rb].imm;
+                if (nd.op_code == 49 || nd.op_code == 50 || nd.op_code == 55 || nd.op_code == 56 || nd.op_code == 58 || nd.op_code == 59) && rv == 0 {
+                    ret la;
+                }
+                if (nd.op_code == 51 || nd.op_code == 52) && rv == 1 { ret la; }
+                if (nd.op_code == 51 || nd.op_code == 54) && rv == 0 {
+                    ret hir_node(h, HOp::ConstInt, 0, nd.ty_id, 0, 0, 0, 0, 0);
+                }
+            }
+            if h.nodes[la].op == HOp::ConstInt {
+                save lv: signed long = h.nodes[la].imm;
+                if (nd.op_code == 49 || nd.op_code == 55 || nd.op_code == 56) && lv == 0 { ret rb; }
+                if nd.op_code == 51 && lv == 1 { ret rb; }
+                if (nd.op_code == 51 || nd.op_code == 54) && lv == 0 {
+                    ret hir_node(h, HOp::ConstInt, 0, nd.ty_id, 0, 0, 0, 0, 0);
+                }
+            }
+            // x + x -> x << 1
+            if nd.op_code == 49 && h.nodes[la].op == HOp::VarRead && h.nodes[rb].op == HOp::VarRead && h.nodes[la].a == h.nodes[rb].a {
+                save one = hir_node(h, HOp::ConstInt, 0, intern_ty(c, int_lit_ty(1)), 0, 0, 0, 0, 1);
+                ret hir_node(h, HOp::BinOp, 58, nd.ty_id, la, one, 0, 0, 0);
+            }
+            ret nid;
+        }
+        HOp::Cmp => {
+            save mut la: long in 0..16384 = 0;
+            save mut rb: long in 0..16384 = 0;
+            if nda < 16384 { la = hir_opt_expr(c, h, self_fid, nda, var_struct, var_has_const, var_const); }
+            if ndb < 16384 { rb = hir_opt_expr(c, h, self_fid, ndb, var_struct, var_has_const, var_const); }
+            h.nodes[nid].a = la;
+            h.nodes[nid].b = rb;
+            if h.nodes[la].op == HOp::ConstInt && h.nodes[rb].op == HOp::ConstInt {
+                save av: signed long = h.nodes[la].imm;
+                save bv: signed long = h.nodes[rb].imm;
+                save mut res: signed long = 0;
+                if nd.op_code == 43 && av == bv { res = 1; }
+                else if nd.op_code == 44 && av != bv { res = 1; }
+                else if nd.op_code == 45 && av < bv { res = 1; }
+                else if nd.op_code == 46 && av <= bv { res = 1; }
+                else if nd.op_code == 47 && av > bv { res = 1; }
+                else if nd.op_code == 48 && av >= bv { res = 1; }
+                ret hir_node(h, HOp::ConstInt, 0, nd.ty_id, 0, 0, 0, 0, res);
+            }
+            save lt: Ty = get_ty(c, h.nodes[la].ty_id);
+            save rt: Ty = get_ty(c, h.nodes[rb].ty_id);
+            match fold_range_cmp(nd.op_code, lt, rt) {
+                FoldResult::AlwaysFalse => { ret hir_node(h, HOp::ConstInt, 0, nd.ty_id, 0, 0, 0, 0, 0); }
+                FoldResult::AlwaysTrue => { ret hir_node(h, HOp::ConstInt, 0, nd.ty_id, 0, 0, 0, 0, 1); }
+                FoldResult::Unknown => { ret nid; }
+            }
+        }
+        HOp::IndexLoad => {
+            if nda < 16384 { h.nodes[nid].a = hir_opt_expr(c, h, self_fid, nda, var_struct, var_has_const, var_const); }
+            if ndb < 16384 { h.nodes[nid].b = hir_opt_expr(c, h, self_fid, ndb, var_struct, var_has_const, var_const); }
+            ret nid;
+        }
+        HOp::LogicAnd => {
+            save mut la: long in 0..16384 = 0;
+            save mut rb: long in 0..16384 = 0;
+            if nda < 16384 { la = hir_opt_expr(c, h, self_fid, nda, var_struct, var_has_const, var_const); }
+            if h.nodes[la].op == HOp::ConstInt {
+                if h.nodes[la].imm == 0 { ret hir_node(h, HOp::ConstInt, 0, nd.ty_id, 0, 0, 0, 0, 0); }
+                if ndb < 16384 { ret hir_opt_expr(c, h, self_fid, ndb, var_struct, var_has_const, var_const); }
+            }
+            if ndb < 16384 { rb = hir_opt_expr(c, h, self_fid, ndb, var_struct, var_has_const, var_const); }
+            h.nodes[nid].a = la;
+            h.nodes[nid].b = rb;
+            ret nid;
+        }
+        HOp::LogicOr => {
+            save mut la: long in 0..16384 = 0;
+            save mut rb: long in 0..16384 = 0;
+            if nda < 16384 { la = hir_opt_expr(c, h, self_fid, nda, var_struct, var_has_const, var_const); }
+            if h.nodes[la].op == HOp::ConstInt {
+                if h.nodes[la].imm != 0 { ret hir_node(h, HOp::ConstInt, 0, nd.ty_id, 0, 0, 0, 0, 1); }
+                if ndb < 16384 { ret hir_opt_expr(c, h, self_fid, ndb, var_struct, var_has_const, var_const); }
+            }
+            if ndb < 16384 { rb = hir_opt_expr(c, h, self_fid, ndb, var_struct, var_has_const, var_const); }
+            h.nodes[nid].a = la;
+            h.nodes[nid].b = rb;
+            ret nid;
+        }
+        _ => { ret nid; }
+    }
+}
+
+// Optimize a statement / Seq in-place
+fn hir_opt_stmt(c: mut Compiler, h: mut HirCtx, self_fid: long in 0..512, nid: long in 0..16384,
+                var_struct: mut [long; 64..65], var_has_const: mut [byte; 64..65], var_const: mut [signed long; 64..65]) -> long in 0..16384 {
+    if nid == 0 || h.aborted == 1 { ret 0; }
+    save nd: HNode = h.nodes[nid];
+    save nda: long = nd.a;
+    save ndb: long = nd.b;
+    save ndc: long = nd.c;
+    save ndd: long = nd.d;
+    match nd.op {
+        HOp::Seq => {
+            save ls: long = ndb;
+            save sc: long = ndc;
+            if ls < 16384 {
+                for i in 0..sc {
+                    if i < 256 {
+                        save li: long = ls + i;
+                        if li < 16384 {
+                            save sn: long = h.lists[li];
+                            if sn < 16384 {
+                                h.lists[li] = hir_opt_stmt(c, h, self_fid, sn, var_struct, var_has_const, var_const);
+                            }
+                        }
+                    }
+                }
+            }
+            ret nid;
+        }
+        HOp::Save => {
+            save mut init: long in 0..16384 = 0;
+            if ndb < 16384 {
+                init = hir_opt_expr(c, h, self_fid, ndb, var_struct, var_has_const, var_const);
+            }
+            h.nodes[nid].b = init;
+            if nda < 64 {
+                if h.nodes[init].op == HOp::StructLit {
+                    var_struct[nda] = init;
+                    // StructLit saved to an immutable local will be scalar-replaced; drop Save!
+                    note(c, "hir-opt: SROA eliminated struct stack allocation");
+                    ret hir_node(h, HOp::Nop, 0, 0, 0, 0, 0, 0, 0);
+                }
+                if h.nodes[init].op == HOp::ConstInt {
+                    var_has_const[nda] = 1;
+                    var_const[nda] = h.nodes[init].imm;
+                } else {
+                    var_has_const[nda] = 0;
+                }
+            }
+            ret nid;
+        }
+        HOp::Assign => {
+            save mut rhs: long in 0..16384 = 0;
+            if ndb < 16384 {
+                rhs = hir_opt_expr(c, h, self_fid, ndb, var_struct, var_has_const, var_const);
+            }
+            h.nodes[nid].b = rhs;
+            if nda < 64 {
+                if h.nodes[rhs].op == HOp::ConstInt {
+                    var_has_const[nda] = 1;
+                    var_const[nda] = h.nodes[rhs].imm;
+                } else {
+                    var_has_const[nda] = 0;
+                }
+            }
+            ret nid;
+        }
+        HOp::Ret => {
+            if nda > 0 && nda < 16384 {
+                h.nodes[nid].a = hir_opt_expr(c, h, self_fid, nda, var_struct, var_has_const, var_const);
+            }
+            ret nid;
+        }
+        HOp::If => {
+            save mut cn: long in 0..16384 = 0;
+            if nda < 16384 {
+                cn = hir_opt_expr(c, h, self_fid, nda, var_struct, var_has_const, var_const);
+            }
+            h.nodes[nid].a = cn;
+            if h.nodes[cn].op == HOp::ConstInt {
+                if h.nodes[cn].imm != 0 {
+                    note(c, "hir-opt: dead else branch eliminated");
+                    if ndb < 16384 { ret hir_opt_stmt(c, h, self_fid, ndb, var_struct, var_has_const, var_const); }
+                    ret 0;
+                } else {
+                    note(c, "hir-opt: dead then branch eliminated");
+                    if ndc > 0 && ndc < 16384 { ret hir_opt_stmt(c, h, self_fid, ndc, var_struct, var_has_const, var_const); }
+                    ret hir_node(h, HOp::Nop, 0, 0, 0, 0, 0, 0, 0);
+                }
+            }
+            // Runtime branch: invalidate mutable constants across branches
+            save empty_c: mut [byte; 64..65] = alloc(byte, 64);
+            save empty_v: mut [signed long; 64..65] = alloc(signed long, 64);
+            if ndb < 16384 { h.nodes[nid].b = hir_opt_stmt(c, h, self_fid, ndb, var_struct, empty_c, empty_v); }
+            save empty_c2: mut [byte; 64..65] = alloc(byte, 64);
+            save empty_v2: mut [signed long; 64..65] = alloc(signed long, 64);
+            if ndc > 0 && ndc < 16384 { h.nodes[nid].c = hir_opt_stmt(c, h, self_fid, ndc, var_struct, empty_c2, empty_v2); }
+            for vi in 0..64 { var_has_const[vi] = 0; }
+            ret nid;
+        }
+        HOp::FieldStore => {
+            if ndb < 16384 {
+                h.nodes[nid].b = hir_opt_expr(c, h, self_fid, ndb, var_struct, var_has_const, var_const);
+            }
+            ret nid;
+        }
+        HOp::IndexStore => {
+            if nda < 16384 { h.nodes[nid].a = hir_opt_expr(c, h, self_fid, nda, var_struct, var_has_const, var_const); }
+            if ndb < 16384 { h.nodes[nid].b = hir_opt_expr(c, h, self_fid, ndb, var_struct, var_has_const, var_const); }
+            if ndc < 16384 { h.nodes[nid].c = hir_opt_expr(c, h, self_fid, ndc, var_struct, var_has_const, var_const); }
+            ret nid;
+        }
+        HOp::ExprStmt => {
+            if nda < 16384 {
+                save ne: long in 0..16384 = hir_opt_expr(c, h, self_fid, nda, var_struct, var_has_const, var_const);
+                h.nodes[nid].a = ne;
+                if hir_is_dead_call(h, ne) {
+                    note(c, "effects: dropped call to pure function with unused result");
+                    ret hir_node(h, HOp::Nop, 0, 0, 0, 0, 0, 0, 0);
+                }
+            }
+            ret nid;
+        }
+        HOp::While => {
+            for vi in 0..64 { var_has_const[vi] = 0; }
+            if nda < 16384 { h.nodes[nid].a = hir_opt_expr(c, h, self_fid, nda, var_struct, var_has_const, var_const); }
+            if ndb < 16384 { h.nodes[nid].b = hir_opt_stmt(c, h, self_fid, ndb, var_struct, var_has_const, var_const); }
+            for vi in 0..64 { var_has_const[vi] = 0; }
+            ret nid;
+        }
+        HOp::For => {
+            if ndb < 16384 { h.nodes[nid].b = hir_opt_expr(c, h, self_fid, ndb, var_struct, var_has_const, var_const); }
+            if ndc < 16384 { h.nodes[nid].c = hir_opt_expr(c, h, self_fid, ndc, var_struct, var_has_const, var_const); }
+            // Invalidate constants for loop body (outer mutable vars change each iteration)
+            for vi in 0..64 { var_has_const[vi] = 0; }
+            if ndd < 16384 {
+                h.nodes[nid].d = hir_opt_stmt(c, h, self_fid, ndd, var_struct, var_has_const, var_const);
+            }
+            for vi in 0..64 { var_has_const[vi] = 0; }
+            ret nid;
+        }
+        _ => { ret nid; }
+    }
+}
+
+// A call to a pure function whose arguments are trivially side-effect free.
+fn hir_is_dead_call(h: HirCtx, nid: long in 0..16384) -> bool {
+    if h.nodes[nid].op != HOp::Call { ret false; }
+    save callee: long = h.nodes[nid].a;
+    if callee >= 512 { ret false; }
+    if h.fns[callee].pure == 0 { ret false; }
+    save ls: long = h.nodes[nid].b;
+    save ac: long = h.nodes[nid].c;
+    if ls >= 16384 || ac > 6 { ret false; }
+    for ai in 0..ac {
+        save li: long = ls + ai;
+        if li >= 16384 { ret false; }
+        save an: long = h.lists[li];
+        if an >= 16384 { ret false; }
+        if h.nodes[an].op != HOp::ConstInt && h.nodes[an].op != HOp::VarRead { ret false; }
+    }
+    ret true;
+}
+
+// True if `fid` calls a function that is not (yet) known to be pure.
+fn hir_calls_impure(h: HirCtx, fid: long in 0..512) -> bool {
+    save start: long = h.fns[fid].node_start;
+    save cnt: long = h.fns[fid].node_count;
+    if start >= 16384 || cnt >= 16384 { ret true; }
+    for k in 0..cnt {
+        save ni: long = start + k;
+        if ni >= 16384 { ret true; }
+        if h.nodes[ni].op == HOp::Call {
+            save callee: long = h.nodes[ni].a;
+            if callee >= 512 { ret true; }
+            if h.fns[callee].valid == 0 || h.fns[callee].pure == 0 { ret true; }
+        }
+    }
+    ret false;
+}
+
+// Effect inference: a function is pure if it has no memory writes and calls only pure
+// functions. Functions outside HIR (syscalls, alloc, match, ...) are treated as impure.
+// Starts optimistic and removes impure functions until a fixed point (handles recursion).
+fn hir_infer_effects(c: Compiler, h: mut HirCtx) {
+    for fi in 0..c.fn_len {
+        if fi < 512 {
+            if h.fns[fi].valid == 1 && h.fns[fi].writes_mem == 0 { h.fns[fi].pure = 1; }
+        }
+    }
+    save mut changed: byte = 1;
+    while changed == 1 {
+        changed = 0;
+        for fi in 0..c.fn_len {
+            if fi < 512 {
+                if h.fns[fi].pure == 1 && hir_calls_impure(h, fi) {
+                    h.fns[fi].pure = 0;
+                    changed = 1;
+                }
+            }
+        }
+    }
+    if c.explain == 1 {
+        for fi in 0..c.fn_len {
+            if fi < 512 {
+                print("explain: effects: fn ");
+                print_ascii_bytes(c.src, c.fns[fi].name_start, c.fns[fi].name_len);
+                if h.fns[fi].pure == 1 {
+                    print(" is pure\n");
+                } else {
+                    print(" is impure or unanalyzed\n");
+                }
+            }
+        }
+    }
+}
+
+// --explain: report which functions were lowered to HIR and why the rest were not.
+fn hir_report_coverage(c: Compiler, h: HirCtx) {
+    if c.explain == 0 { ret; }
+    save mut lowered: long in 0..513 = 0;
+    for fi in 0..c.fn_len {
+        if fi < 512 {
+            if h.fns[fi].valid == 1 {
+                if lowered < 512 { lowered = lowered + 1; }
+            } else {
+                print("explain: hir: fn ");
+                print_ascii_bytes(c.src, c.fns[fi].name_start, c.fns[fi].name_len);
+                save r: byte = h.fns[fi].fail_reason;
+                if r == 1 { print(" not lowered: has `requires`"); }
+                else if r == 2 { print(" not lowered: too many parameters"); }
+                else if r == 3 { print(" not lowered: non-scalar return type"); }
+                else if r == 4 { print(" not lowered: unsupported parameter type"); }
+                else { print(" not lowered: unsupported statement/expression"); }
+                if h.fns[fi].fail_line > 0 {
+                    print(" near line ");
+                    print_long(h.fns[fi].fail_line);
+                }
+                print("\n");
+            }
+        }
+    }
+    print("explain: hir: coverage ");
+    print_long(lowered);
+    print("/");
+    print_long(c.fn_len);
+    print(" functions lowered\n");
+}
+
+fn hir_optimize_fn(c: mut Compiler, h: mut HirCtx, fid: long in 0..512) {
+    if h.fns[fid].valid == 0 { ret; }
+    h.aborted = 0;
+    save var_struct: mut [long; 64..65] = alloc(long, 64);
+    save var_has_const: mut [byte; 64..65] = alloc(byte, 64);
+    save var_const: mut [signed long; 64..65] = alloc(signed long, 64);
+    save new_root: long in 0..16384 = hir_opt_stmt(c, h, fid, h.fns[fid].root, var_struct, var_has_const, var_const);
+    if h.aborted == 0 && new_root > 0 {
+        h.fns[fid].root = new_root;
+    }
+}

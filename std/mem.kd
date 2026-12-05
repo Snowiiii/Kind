@@ -1,0 +1,50 @@
+// ===================== std/mem.kd =====================
+// Bounds-proven byte slice utilities (zero runtime checks).
+
+enum ByteIndex {
+    NotFound,
+    At(long),
+}
+
+fn mem_copy(dst: mut [byte; ..], src: [byte; ..]) requires len(dst) >= len(src) {
+    for i in 0..len(src) {
+        dst[i] = src[i];
+    }
+}
+
+fn mem_fill(dst: mut [byte; ..], val: byte) {
+    for i in 0..len(dst) {
+        dst[i] = val;
+    }
+}
+
+fn mem_eq(a: [byte; ..], b: [byte; ..]) -> bool {
+    if len(a) != len(b) { ret false; }
+    for i in 0..len(a) {
+        save ba: byte = a[i];
+        if i < len(b) {
+            if ba != b[i] { ret false; }
+        }
+    }
+    ret true;
+}
+
+fn mem_starts_with(buf: [byte; ..], prefix: [byte; ..]) -> bool {
+    if len(buf) < len(prefix) { ret false; }
+    for i in 0..len(prefix) {
+        save bp: byte = prefix[i];
+        if i < len(buf) {
+            if buf[i] != bp { ret false; }
+        }
+    }
+    ret true;
+}
+
+fn mem_find_byte(buf: [byte; ..], needle: byte) -> ByteIndex {
+    for i in 0..len(buf) {
+        if buf[i] == needle {
+            ret ByteIndex::At(i);
+        }
+    }
+    ret ByteIndex::NotFound;
+}

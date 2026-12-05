@@ -1,0 +1,417 @@
+// ===================== Data Structures =====================
+
+enum TyKind {
+    Void,
+    Int,
+    Bool,
+    Struct,
+    Slice,
+    Array,
+    Float,
+    Enum,
+}
+
+enum TextKind {
+    None,
+    Ascii,
+    Utf8,
+}
+
+enum LenFactKind {
+    None,
+    Is,
+    Below,
+    Le,
+}
+
+enum FixupKind {
+    FnCall,
+    Rodata,
+}
+
+enum SignMode {
+    NonNeg,
+    Pos,
+    Neg,
+    Signed,
+}
+
+enum FoldResult {
+    AlwaysFalse,
+    AlwaysTrue,
+    Unknown,
+}
+
+struct Tok {
+    kind: byte,
+    start: long,
+    len: long,
+    val: long,
+    fval: inf nan double,
+    line: long,
+    col: long,
+}
+
+struct Ty {
+    kind: TyKind,
+    signed: byte,        // 0=unsigned, 1=signed
+    bits: byte,          // 8, 16, 32, 64
+    mutable: byte,       // 0=immutable, 1=mutable
+    is_alias: byte,      // 0=exclusive/noalias when mut, 1=opt-in `alias mut`
+    is_text: TextKind,
+    is_nonzero: byte,    // 1=proven != 0
+    is_ieee: byte,       // 1=opt-in NaN/inf float (0=strictly finite)
+    is_lit: byte,        // 1=untyped numeric literal
+    is_stack: byte,      // 1=points to local stack alloca (cannot escape)
+    is_owned: byte,      // 1=heap buffer owned by alloc() (can be freed once)
+    is_wrap: byte,       // 1=opt-in 2's-complement wraparound integer arithmetic
+    lo: signed long,     // inclusive lower bound for int
+    hi: signed long,     // inclusive upper bound for int (valid when unbounded_u64==0)
+    unbounded_u64: byte, // 1=unsigned int upper bound > signed long::MAX (up to long::MAX)
+    flo: inf nan double,    // inclusive lower bound for finite float
+    fhi: inf nan double,    // inclusive upper bound for finite float
+    has_frange: byte,    // 1=explicit/computed float range
+    struct_id: long,     // index into Compiler.structs or Compiler.enums
+    elem_ty_id: long,    // index into Compiler.tys for array/slice element type
+    elem_size: long,     // byte size of element (or struct/enum size)
+    len_lo: long,        // inclusive min length for array/slice/string
+    len_hi: long,        // inclusive max length for array/slice/string
+    len_fact_kind: LenFactKind,
+    len_fact_id: long,   // slot of slice length, or 999999 for argc()
+    is_const: byte,      // 1=compile-time constant int/bool
+    const_val: signed long, // constant value when is_const==1
+}
+
+struct StructInfo {
+    name_start: long,
+    name_len: long,
+    field_start: long,
+    field_count: long,
+    size: long,
+    zero_valid: byte,
+}
+
+struct FieldInfo {
+    name_start: long,
+    name_len: long,
+    offset: long in 0..65536,
+    ty_id: long in 0..65536,
+}
+
+struct EnumInfo {
+    name_start: long,
+    name_len: long,
+    var_start: long,
+    var_count: long,
+    has_payload: byte,
+    size: long,
+    zero_valid: byte,
+}
+
+struct VariantInfo {
+    name_start: long,
+    name_len: long,
+    has_payload: byte,
+    ty_id: long in 0..65536,
+}
+
+struct FnInfo {
+    name_start: long,
+    name_len: long,
+    param_start: long,
+    param_count: long,
+    req_start: long,
+    req_count: long,
+    body_tok: long,
+    code_off: long,
+    ret_ty_id: long in 0..65536,
+}
+
+struct ReqInfo {
+    lhs_is_len: byte,
+    lhs_param: long in 0..64,
+    op: byte,
+    rhs_is_len: byte, // 0=param, 1=len(param), 2=const
+    rhs_param: long in 0..64,
+    rhs_const: signed long,
+}
+
+struct ParamInfo {
+    name_start: long,
+    name_len: long,
+    ty_id: long in 0..65536,
+}
+
+struct VarInfo {
+    name_start: long,
+    name_len: long,
+    slot: long,
+    len_slot: long,
+    reg: byte in 0..16, // 0 = stack slot, else 3(rbx)/12(r12)/13(r13)/14(r14)
+    mutable: byte, // variable binding mutability
+    owned: byte,   // 1 = owns an alloc() heap buffer
+    freed: byte,   // 1 = already freed via free()
+    root_id: long, // root variable ID for alias/provenance tracking
+    decl_ty_id: long in 0..65536,
+    cur_ty_id: long in 0..65536,
+}
+
+struct Fixup {
+    kind: FixupKind,
+    pos: long,
+    target: long,
+}
+
+struct LoopInfo {
+    head_off: long,
+    break_start: long,
+    cont_start: long,
+    is_for: byte,
+    var_start: long,
+}
+
+struct Fact {
+    var_id: long,  // 999999 = __argc
+    op: byte,         // 43..=48 (== != < <= > >=)
+    other_ty_id: long in 0..65536,
+}
+
+struct FileSpan {
+    path_start: long,
+    path_len: long,
+    start_off: long,
+    end_off: long,
+    start_line: long,
+}
+
+struct Compiler {
+    src: [byte; ..],
+    file_paths: [byte; ..],
+    file_spans: [FileSpan; 256..257],
+    file_span_len: long in 0..257,
+    toks: mut [Tok; 262144..262145],
+    tok_len: long in 0..262145,
+    pos: long in 0..262145,
+
+    tys: mut [Ty; 65536..65537],
+    ty_len: long in 0..65537,
+
+    code: mut [byte; 524288..524289],
+    code_len: long in 0..524289,
+    rodata: mut [byte; 65536..65537],
+    rodata_len: long in 0..65537,
+
+    fixups: mut [Fixup; 65536..65537],
+    fixup_len: long in 0..65537,
+
+    structs: mut [StructInfo; 256..257],
+    struct_len: long in 0..257,
+    fields: mut [FieldInfo; 2048..2049],
+    field_len: long in 0..2049,
+
+    enums: mut [EnumInfo; 128..129],
+    enum_len: long in 0..129,
+    variants: mut [VariantInfo; 1024..1025],
+    variant_len: long in 0..1025,
+
+    fns: mut [FnInfo; 512..513],
+    fn_len: long in 0..513,
+    params: mut [ParamInfo; 4096..4097],
+    param_len: long in 0..4097,
+    reqs: mut [ReqInfo; 1024..1025],
+    req_len: long in 0..1025,
+    len_le_a: mut [long; 32..33],
+    len_le_b: mut [long; 32..33],
+    len_le_cnt: long in 0..33,
+
+    vars: mut [VarInfo; 512..513],
+    var_len: long in 0..513,
+
+    loops: mut [LoopInfo; 64..65],
+    loop_depth: long in 0..65,
+    breaks: mut [long; 1024..1025],
+    break_len: long in 0..1025,
+    conts: mut [long; 1024..1025],
+    cont_len: long in 0..1025,
+
+    facts: mut [Fact; 256..257],
+    fact_t_len: long in 0..257,
+    fact_f_len: long in 0..257,
+    facts_f: mut [Fact; 256..257],
+
+    next_slot: long in 0..65537,
+    max_slot: long in 0..65537,
+    alloca_bytes: long in 0..524289,
+    has_sret: byte,
+    sret_slot: long in 0..65537,
+    sret_size: long in 0..65537,
+    cur_ret_ty_id: long in 0..65536,
+    in_main: byte,
+    has_path_buf: byte,
+    path_buf_off: long in 0..524289,
+    min_argc: signed long,
+    explain: byte,
+    test_mode: byte,
+    ieee_ctx: byte,
+    in_cond_var: long, // variable ID if last expr was a Var
+    expr_root_id: long, // root provenance ID of last evaluated ref expr (999999=fresh)
+    expr_field_off: long, // struct field offset if last expr was s.field (999999=whole)
+    expr_has_range: byte, // 1 if last expr was a constant sub-slice [expr_sub_lo..expr_sub_hi)
+    expr_sub_lo: long,
+    expr_sub_hi: long,
+    reg_count: byte in 0..5, // allocated callee-saved regs (rbx, r12, r13, r14) in current fn
+}
+
+// ===================== Error, Explain & Byte Helpers =====================
+
+fn fail(msg: ascii[..]) {
+    eprint("error: ");
+    eprint(msg);
+    eprint("\n");
+    exit 1;
+}
+
+fn fail_at(c: Compiler, msg: ascii[..]) {
+    save p = c.pos;
+    save mut line: long = 1;
+    save mut col: long = 1;
+    save mut tok_off: long = 0;
+    if p < 262144 {
+        line = c.toks[p].line;
+        col = c.toks[p].col;
+        tok_off = c.toks[p].start;
+    }
+    // Locate originating file span
+    save mut found_span: long in 0..257 = 256;
+    save mut si: long in 0..257 = 0;
+    while si < c.file_span_len && si < 256 {
+        if tok_off >= c.file_spans[si].start_off && tok_off < c.file_spans[si].end_off {
+            found_span = si;
+            break;
+        }
+        si = si + 1;
+    }
+    save fsl = c.file_span_len;
+    if found_span == 256 && fsl > 0 {
+        found_span = fsl - 1;
+    }
+    eprint("error at ");
+    save mut local_line: long = line;
+    if found_span < 256 {
+        save ps: long = c.file_spans[found_span].path_start;
+        save pl: long = c.file_spans[found_span].path_len;
+        save sl: long = c.file_spans[found_span].start_line;
+        eprint_ascii_bytes(c.file_paths, ps, pl);
+        eprint(":");
+        if line >= sl && line < 1048576 && sl < 1048576 {
+            local_line = sub_u(line, sl) + 1;
+        }
+    }
+    eprint_long(local_line);
+    eprint(":");
+    eprint_long(col);
+    eprint(": ");
+    eprint(msg);
+    eprint("\n");
+    // Print offending source line and caret
+    save src: [byte; ..] = c.src;
+    if tok_off <= len(src) && tok_off < 1048576 {
+        save mut ls: long in 0..1048576 = tok_off;
+        if ls == len(src) && ls > 0 { ls = ls - 1; }
+        while ls > 0 {
+            save prev: long in 0..1048576 = ls - 1;
+            if prev < len(src) && src[prev] == '\n' { break; }
+            ls = prev;
+        }
+        save mut le: long in 0..1048576 = ls;
+        while le < len(src) && le < 1048575 {
+            if src[le] == '\n' || src[le] == '\r' { break; }
+            le = le + 1;
+        }
+        if le > ls && le <= len(src) {
+            eprint("  ");
+            eprint_ascii_bytes(src, ls, sub_u(le, ls));
+            eprint("\n  ");
+            save mut ci: long = 1;
+            while ci < col && ci < 200 {
+                eprint(" ");
+                ci = ci + 1;
+            }
+            eprint("^\n");
+        }
+    }
+    exit 1;
+}
+
+fn note(c: Compiler, msg: ascii[..]) {
+    if c.explain == 1 {
+        print("explain: ");
+        print(msg);
+        print("\n");
+    }
+}
+
+fn intern_ty(c: mut Compiler, t: Ty) -> long in 0..65536 {
+    save id = c.ty_len;
+    if id < 65536 {
+        c.tys[id] = t;
+        c.ty_len = id + 1;
+        ret id;
+    }
+    fail("type table overflow");
+    exit 1;
+}
+
+fn get_ty(c: Compiler, id: long in 0..65536) -> Ty {
+    ret c.tys[id];
+}
+
+// Convert IEEE 754 double bit pattern to float bit pattern (round-to-zero/nearest)
+fn f64_to_f32_bits(b: long) -> long {
+    save sign: long = (b >> 32) & 0x80000000;
+    save exp64: long in 0..2048 = (b >> 52) & 0x7FF;
+    save frac64: long = b & 0x000FFFFFFFFFFFFF;
+    if exp64 == 0 {
+        ret sign; // zero / subnormal
+    }
+    if exp64 == 0x7FF {
+        // inf or NaN
+        if frac64 == 0 { ret sign | 0x7F800000; }
+        ret sign | 0x7FC00000;
+    }
+    save exp32_i: signed long = (exp64 as signed long) - 1023 + 127;
+    if exp32_i <= 0 {
+        ret sign;
+    }
+    if exp32_i >= 255 {
+        ret sign | 0x7F800000;
+    }
+    save exp32: long = ((exp32_i as long) & 0xFF) << 23;
+    save frac32: long = (frac64 >> 29) & 0x7FFFFF;
+    ret sign | exp32 | frac32;
+}
+
+fn span_eq_str(src: [byte; ..], start: long, slen: long, lit: ascii[..]) -> bool {
+    if slen != len(lit) { ret false; }
+    if start >= len(src) { ret false; }
+    for i in 0..len(lit) {
+        save idx: long = start + i;
+        if idx >= len(src) { ret false; }
+        if src[idx] != lit[i] { ret false; }
+    }
+    ret true;
+}
+
+fn span_eq(src: [byte; ..], s1: long, l1: long, s2: long, l2: long) -> bool {
+    if l1 != l2 { ret false; }
+    if s1 >= len(src) || s2 >= len(src) || l1 > len(src) { ret false; }
+    save mut i: long = 0;
+    while i < l1 {
+        save i1: long = s1 + i;
+        save i2: long = s2 + i;
+        if i1 >= len(src) || i2 >= len(src) { ret false; }
+        if src[i1] != src[i2] { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}

@@ -1,0 +1,736 @@
+// ===================== Strict Type & Proof Checker =====================
+
+fn empty_ty() -> Ty {
+    ret Ty {
+        kind: TyKind::Void, signed: 0, bits: 0, mutable: 0, is_alias: 0, is_text: TextKind::None,
+        is_nonzero: 0, is_ieee: 0, is_lit: 0, is_stack: 0, is_owned: 0, is_wrap: 0,
+        lo: 0, hi: 0, unbounded_u64: 0,
+        flo: 0.0, fhi: 0.0, has_frange: 0,
+        struct_id: 0, elem_ty_id: 0, elem_size: 0,
+        len_lo: 0, len_hi: 0, len_fact_kind: LenFactKind::None, len_fact_id: 0,
+        is_const: 0, const_val: 0,
+    };
+}
+
+fn base_int_lo(signed: byte, bits: byte) -> signed long {
+    if signed == 0 { ret 0; }
+    if bits == 8 { ret -128; }
+    if bits == 16 { ret -32768; }
+    if bits == 32 { ret -2147483648; }
+    ret -9223372036854775807;
+}
+
+fn base_int_hi(signed: byte, bits: byte) -> signed long {
+    if signed == 0 {
+        if bits == 8 { ret 255; }
+        if bits == 16 { ret 65535; }
+        if bits == 32 { ret 4294967295; }
+        ret 9223372036854775807;
+    }
+    if bits == 8 { ret 127; }
+    if bits == 16 { ret 32767; }
+    if bits == 32 { ret 2147483647; }
+    ret 9223372036854775807;
+}
+
+fn int_ty(signed: byte, bits: byte) -> Ty {
+    save mut t: Ty = empty_ty();
+    t.kind = TyKind::Int;
+    t.signed = signed;
+    t.bits = bits;
+    t.lo = base_int_lo(signed, bits);
+    t.hi = base_int_hi(signed, bits);
+    if signed == 0 && bits == 64 { t.unbounded_u64 = 1; }
+    ret t;
+}
+
+fn int_lit_ty(v: long) -> Ty {
+    save mut t: Ty = empty_ty();
+    t.kind = TyKind::Int;
+    t.signed = 1;
+    t.bits = 64;
+    t.is_lit = 1;
+    if v != 0 { t.is_nonzero = 1; }
+    if v <= 9223372036854775807 {
+        t.lo = v as signed long;
+        t.hi = v as signed long;
+        t.is_const = 1;
+        t.const_val = v as signed long;
+    } else {
+        t.signed = 0;
+        t.lo = 0;
+        t.hi = 9223372036854775807;
+        t.unbounded_u64 = 1;
+    }
+    ret t;
+}
+
+fn float_max(bits: byte) -> inf nan double {
+    if bits == 32 { ret 340282346638528859811704183484516925440.0; }
+    // ~1.0e304 (fits cleanly in double)
+    save e38: inf nan double = 100000000000000000000000000000000000000.0;
+    save e76: inf nan double = e38 * e38;
+    save e152: inf nan double = e76 * e76;
+    ret e152 * e152;
+}
+
+fn float_ty(bits: byte, is_ieee: byte) -> Ty {
+    save mut t: Ty = empty_ty();
+    t.kind = TyKind::Float;
+    t.bits = bits;
+    t.is_ieee = is_ieee;
+    save m: inf nan double = float_max(bits);
+    t.flo = -m;
+    t.fhi = m;
+    ret t;
+}
+
+fn float_lit_ty(v: inf nan double) -> Ty {
+    save mut t: Ty = empty_ty();
+    t.kind = TyKind::Float;
+    t.bits = 64;
+    t.is_lit = 1;
+    t.flo = v;
+    t.fhi = v;
+    t.has_frange = 1;
+    if v != 0.0 { t.is_nonzero = 1; }
+    ret t;
+}
+
+fn bool_ty() -> Ty {
+    save mut t: Ty = empty_ty();
+    t.kind = TyKind::Bool;
+    t.bits = 8;
+    t.lo = 0;
+    t.hi = 1;
+    ret t;
+}
+
+fn is_zero_valid_ty(c: Compiler, t: Ty) -> bool {
+    if t.is_nonzero == 1 { ret false; }
+    match t.kind {
+        TyKind::Int => { ret t.lo <= 0 && (t.unbounded_u64 == 1 || t.hi >= 0); }
+        TyKind::Bool => { ret true; }
+        TyKind::Float => {
+            if t.is_ieee != 0 { ret true; }
+            ret t.flo <= 0.0 && t.fhi >= 0.0;
+        }
+        TyKind::Struct => {
+            save sid: long = t.struct_id;
+            if sid < 256 { ret c.structs[sid].zero_valid == 1; }
+            ret false;
+        }
+        TyKind::Enum => {
+            save eid: long = t.struct_id;
+            if eid < 128 { ret c.enums[eid].zero_valid == 1; }
+            ret false;
+        }
+        TyKind::Array => {
+            save etid: long = t.elem_ty_id;
+            if etid < 65536 { ret is_zero_valid_ty(c, get_ty(c, etid)); }
+            ret false;
+        }
+        _ => { ret false; }
+    }
+}
+
+fn check_assignable(c: Compiler, from: Ty, to: Ty) {
+    // Text subtyping: ascii -> utf8 OK; utf8 -> ascii ERROR
+    if from.is_text != TextKind::None || to.is_text != TextKind::None {
+        if from.is_text == TextKind::None || to.is_text == TextKind::None {
+            fail_at(c, "type mismatch between text and non-text");
+        }
+        if from.is_text == TextKind::Utf8 && to.is_text == TextKind::Ascii {
+            fail_at(c, "cannot prove utf8 is ascii");
+        }
+    }
+
+    // Sequences (array=5, slice=4)
+    if to.kind == TyKind::Slice || to.kind == TyKind::Array {
+        if from.kind != TyKind::Slice && from.kind != TyKind::Array {
+            fail_at(c, "type mismatch: expected array or slice");
+        }
+        if to.kind == TyKind::Array {
+            if from.kind != TyKind::Array || from.len_lo != to.len_lo {
+                fail_at(c, "array length mismatch");
+            }
+        } else {
+            if to.mutable == 1 && from.mutable == 0 {
+                fail_at(c, "cannot pass immutable slice/array as mutable");
+            }
+            if to.mutable == 1 && to.is_alias == 0 && from.is_alias == 1 {
+                fail_at(c, "cannot pass alias mut slice as exclusive mut");
+            }
+            if to.is_owned == 1 && from.is_owned == 0 {
+                fail_at(c, "expected owned buffer from alloc()");
+            }
+            if from.len_lo < to.len_lo || from.len_hi > to.len_hi {
+                fail_at(c, "cannot prove slice length fits target bounds");
+            }
+        }
+        save fid: long = from.elem_ty_id;
+        save tid: long = to.elem_ty_id;
+        if fid < 65536 && tid < 65536 {
+            save fe: Ty = get_ty(c, fid);
+            save te: Ty = get_ty(c, tid);
+            check_assignable(c, fe, te);
+            if to.kind == TyKind::Slice && to.mutable == 1 {
+                // Mutable slices are invariant in their element type
+                check_assignable(c, te, fe);
+            }
+        }
+        ret;
+    }
+    if from.kind == TyKind::Slice || from.kind == TyKind::Array {
+        fail_at(c, "type mismatch: unexpected array or slice");
+    }
+
+    // Structs
+    if to.kind == TyKind::Struct || from.kind == TyKind::Struct {
+        if from.kind != TyKind::Struct || to.kind != TyKind::Struct || from.struct_id != to.struct_id {
+            fail_at(c, "struct type mismatch");
+        }
+        if to.mutable == 1 && from.mutable == 0 {
+            fail_at(c, "cannot pass immutable struct as mutable");
+        }
+        if to.mutable == 1 && to.is_alias == 0 && from.is_alias == 1 {
+            fail_at(c, "cannot pass alias mut struct as exclusive mut");
+        }
+        ret;
+    }
+
+    // Enums
+    if to.kind == TyKind::Enum || from.kind == TyKind::Enum {
+        if from.kind != TyKind::Enum || to.kind != TyKind::Enum || from.struct_id != to.struct_id {
+            fail_at(c, "enum type mismatch");
+        }
+        ret;
+    }
+
+    // Kind must match
+    if from.kind != to.kind {
+        fail_at(c, "type mismatch");
+    }
+
+    // Nonzero requirement
+    if to.is_nonzero == 1 && from.is_nonzero == 0 {
+        fail_at(c, "cannot prove value is nonzero");
+    }
+
+    // Floats (is_ieee bitmask: 1=inf, 2=nan, 3=inf nan)
+    if to.kind == TyKind::Float {
+        if from.is_lit == 0 && from.bits != to.bits {
+            fail_at(c, "float width mismatch (float vs double)");
+        }
+        if (from.is_ieee & 1) != 0 && (to.is_ieee & 1) == 0 {
+            fail_at(c, "cannot prove inf float is finite");
+        }
+        if (from.is_ieee & 2) != 0 && (to.is_ieee & 2) == 0 {
+            fail_at(c, "cannot prove float is not NaN");
+        }
+        if to.is_ieee != 0 { ret; }
+        if from.flo < to.flo || from.fhi > to.fhi {
+            fail_at(c, "float range does not fit target type");
+        }
+        ret;
+    }
+
+    // Integers
+    if to.kind == TyKind::Int {
+        if from.lo < to.lo {
+            fail_at(c, "integer lower bound does not fit target type");
+        }
+        if to.unbounded_u64 == 0 {
+            if from.unbounded_u64 == 1 || from.hi > to.hi {
+                fail_at(c, "integer upper bound does not fit target type");
+            }
+        }
+        ret;
+    }
+}
+
+fn f_min2(a: inf nan double, b: inf nan double) -> inf nan double {
+    if a < b { ret a; }
+    ret b;
+}
+
+fn f_max2(a: inf nan double, b: inf nan double) -> inf nan double {
+    if a > b { ret a; }
+    ret b;
+}
+
+fn i_min2(a: signed long, b: signed long) -> signed long {
+    if a < b { ret a; }
+    ret b;
+}
+
+fn i_max2(a: signed long, b: signed long) -> signed long {
+    if a > b { ret a; }
+    ret b;
+}
+
+fn check_float_binop(c: Compiler, op: byte, a: Ty, b: Ty) -> Ty {
+    if op != 49 && op != 50 && op != 51 && op != 52 {
+        fail_at(c, "unsupported operator on float");
+    }
+    save mut bits: byte = a.bits;
+    if a.is_lit == 1 { bits = b.bits; }
+    else if b.is_lit == 0 && a.bits != b.bits {
+        fail_at(c, "cannot mix float and double");
+    }
+    save fflags: byte = a.is_ieee | b.is_ieee | c.ieee_ctx;
+
+    save mut res: Ty = float_ty(bits, fflags);
+    if a.is_lit == 1 && b.is_lit == 1 { res.is_lit = 1; }
+    // `inf nan` (3): full IEEE 754 allowed
+    if fflags == 3 { ret res; }
+    // `inf` only (1): overflow to +/-Inf allowed, but NaN-producing ops rejected!
+    if fflags == 1 {
+        if op == 52 {
+            if (a.is_nonzero == 0 && b.is_nonzero == 0) || ((a.is_ieee & 1) != 0 && (b.is_ieee & 1) != 0) {
+                fail_at(c, "division may produce NaN (0/0 or Inf/Inf); add `nan` or prove operands nonzero/finite");
+            }
+        } else if op == 51 {
+            if ((a.is_ieee & 1) != 0 && b.is_nonzero == 0) || ((b.is_ieee & 1) != 0 && a.is_nonzero == 0) {
+                fail_at(c, "multiplication may produce NaN (0 * Inf); add `nan` or prove operand nonzero");
+            }
+        } else if op == 49 {
+            if (a.is_ieee & 1) != 0 && (b.is_ieee & 1) != 0 && (a.flo < 0.0 || b.flo < 0.0) {
+                fail_at(c, "Inf + (-Inf) may produce NaN; add `nan`");
+            }
+        } else if op == 50 {
+            if (a.is_ieee & 1) != 0 && (b.is_ieee & 1) != 0 && ((a.fhi >= 0.0 && b.fhi >= 0.0) || (a.flo < 0.0 && b.flo < 0.0)) {
+                fail_at(c, "Inf - Inf may produce NaN; add `nan`");
+            }
+        }
+        ret res;
+    }
+    // `nan` only (2): NaN allowed, still must not overflow to Inf (unless bounded)
+    if fflags == 2 { ret res; }
+
+    if op == 52 && b.is_nonzero == 0 {
+        fail_at(c, "cannot prove float divisor is nonzero");
+    }
+    save mut lo: inf nan double = 0.0;
+    save mut hi: inf nan double = 0.0;
+    if op == 49 { // +
+        lo = a.flo + b.flo;
+        hi = a.fhi + b.fhi;
+    } else if op == 50 { // -
+        lo = a.flo - b.fhi;
+        hi = a.fhi - b.flo;
+    } else if op == 51 { // *
+        save p1: inf nan double = a.flo * b.flo;
+        save p2: inf nan double = a.flo * b.fhi;
+        save p3: inf nan double = a.fhi * b.flo;
+        save p4: inf nan double = a.fhi * b.fhi;
+        lo = f_min2(f_min2(p1, p2), f_min2(p3, p4));
+        hi = f_max2(f_max2(p1, p2), f_max2(p3, p4));
+    } else { // /
+        // If divisor range spans across 0 (even with nonzero), could be tiny -> infinity
+        if b.flo <= 0.0 && b.fhi >= 0.0 {
+            fail_at(c, "cannot prove finite float division: divisor range includes 0");
+        }
+        save q1: inf nan double = a.flo / b.flo;
+        save q2: inf nan double = a.flo / b.fhi;
+        save q3: inf nan double = a.fhi / b.flo;
+        save q4: inf nan double = a.fhi / b.fhi;
+        lo = f_min2(f_min2(q1, q2), f_min2(q3, q4));
+        hi = f_max2(f_max2(q1, q2), f_max2(q3, q4));
+    }
+    save m: inf nan double = float_max(bits);
+    if lo - lo != 0.0 || hi - hi != 0.0 || lo < -m || hi > m {
+        fail_at(c, "cannot prove float operation stays finite (narrow ranges or use `inf`/`nan`)");
+    }
+    res.flo = lo;
+    res.fhi = hi;
+    res.has_frange = 1;
+    if lo > 0.0 || hi < 0.0 { res.is_nonzero = 1; }
+    note(c, "finiteness check removed: float op proven finite");
+    ret res;
+}
+
+fn check_int_binop(c: Compiler, op: byte, a: Ty, b: Ty) -> Ty {
+    save is_shift: bool = (op == 58 || op == 59);
+    save mut signed: byte = a.signed;
+    save mut bits: byte = a.bits;
+    if is_shift {
+        if a.is_lit == 1 && b.is_lit == 0 {
+            signed = 0;
+            bits = 64;
+        }
+    } else {
+        if a.is_lit == 1 && b.is_lit == 0 {
+            signed = b.signed;
+            bits = b.bits;
+        } else if a.is_lit == 0 && b.is_lit == 0 {
+            if a.signed != b.signed || a.bits != b.bits {
+                fail_at(c, "integer type mismatch in binary operator");
+            }
+        }
+    }
+
+    save mut res: Ty = empty_ty();
+    res.kind = TyKind::Int;
+    res.signed = signed;
+    res.bits = bits;
+    if a.is_lit == 1 && b.is_lit == 1 { res.is_lit = 1; }
+
+    // Bitwise & | ^
+    if op == 54 || op == 55 || op == 56 {
+        if a.lo < 0 || b.lo < 0 {
+            fail_at(c, "bitwise operator requires non-negative operands (use `bits(x)`)");
+        }
+        if op == 54 { // &
+            res.lo = 0;
+            if a.unbounded_u64 == 1 && b.unbounded_u64 == 1 {
+                res.hi = 9223372036854775807;
+                res.unbounded_u64 = 1;
+            } else if a.unbounded_u64 == 1 {
+                res.hi = b.hi;
+            } else if b.unbounded_u64 == 1 {
+                res.hi = a.hi;
+            } else {
+                res.hi = i_min2(a.hi, b.hi);
+            }
+        } else if op == 55 { // |
+            res.lo = i_max2(a.lo, b.lo);
+            if a.is_nonzero == 1 || b.is_nonzero == 1 || res.lo > 0 { res.is_nonzero = 1; }
+            if a.unbounded_u64 == 1 || b.unbounded_u64 == 1 {
+                res.hi = 9223372036854775807;
+                res.unbounded_u64 = 1;
+            } else {
+                save mx: signed long = i_max2(a.hi, b.hi);
+                // Conservative power-of-2 mask bound
+                if mx <= 255 { res.hi = 255; }
+                else if mx <= 65535 { res.hi = 65535; }
+                else if mx <= 4294967295 { res.hi = 4294967295; }
+                else { res.hi = 9223372036854775807; }
+            }
+        } else { // ^
+            res.lo = 0;
+            if a.unbounded_u64 == 1 || b.unbounded_u64 == 1 {
+                res.hi = 9223372036854775807;
+                res.unbounded_u64 = 1;
+            } else {
+                save mx: signed long = i_max2(a.hi, b.hi);
+                if mx <= 255 { res.hi = 255; }
+                else if mx <= 65535 { res.hi = 65535; }
+                else if mx <= 4294967295 { res.hi = 4294967295; }
+                else { res.hi = 9223372036854775807; }
+            }
+        }
+        ret res;
+    }
+
+    // Shifts << >>
+    if op == 58 || op == 59 {
+        if b.lo < 0 || b.unbounded_u64 == 1 || b.hi >= (bits as signed long) {
+            fail_at(c, "cannot prove shift count is within bit width");
+        }
+        note(c, "shift-bounds check removed");
+        save sh_lo: byte in 0..64 = (bits(b.lo) & 63) as byte;
+        save sh_hi: byte in 0..64 = (bits(b.hi) & 63) as byte;
+        if op == 58 { // <<
+            if a.lo < 0 {
+                fail_at(c, "left shift requires non-negative operand");
+            }
+            save alo_i: signed long = a.lo;
+            save ahi_i: signed long = a.hi;
+            if a.unbounded_u64 == 0 && alo_i >= 0 && alo_i <= 2147483647 && ahi_i >= 0 && ahi_i <= 2147483647 && sh_lo <= 31 && sh_hi <= 31 {
+                res.lo = ((alo_i as long) << sh_lo) as signed long;
+                res.hi = ((ahi_i as long) << sh_hi) as signed long;
+            } else {
+                res.lo = 0;
+                res.hi = 9223372036854775807;
+                res.unbounded_u64 = 1;
+            }
+        } else { // >>
+            save alo_i: signed long = a.lo;
+            save ahi_i: signed long = a.hi;
+            if a.unbounded_u64 == 1 {
+                res.lo = 0;
+                if sh_lo > 0 {
+                    res.hi = ((0xFFFFFFFFFFFFFFFF >> sh_lo) & 0x7FFFFFFFFFFFFFFF) as signed long;
+                } else {
+                    res.hi = 9223372036854775807;
+                    res.unbounded_u64 = 1;
+                }
+            } else if alo_i >= 0 && ahi_i >= 0 {
+                res.lo = ((alo_i as long) >> sh_hi) as signed long;
+                res.hi = ((ahi_i as long) >> sh_lo) as signed long;
+            } else {
+                res.lo = alo_i >> sh_lo;
+                res.hi = ahi_i >> sh_hi;
+            }
+        }
+        if res.lo > 0 || (res.unbounded_u64 == 0 && res.hi < 0) { res.is_nonzero = 1; }
+        ret res;
+    }
+
+    // Divide / Remainder
+    if op == 52 || op == 53 {
+        if b.is_nonzero == 0 {
+            fail_at(c, "cannot prove divisor is nonzero");
+        }
+        note(c, "divide-by-zero check removed");
+        save blo: signed long = b.lo;
+        save bhi: signed long = b.hi;
+        if op == 52 {
+            if a.unbounded_u64 == 1 {
+                res.lo = 0;
+                res.hi = 9223372036854775807;
+                res.unbounded_u64 = 1;
+            } else if a.lo >= 0 && blo > 0 {
+                if b.unbounded_u64 == 0 && bhi > 0 {
+                    res.lo = a.lo / bhi;
+                } else {
+                    res.lo = 0;
+                }
+                res.hi = a.hi / blo;
+                if res.lo > 0 { res.is_nonzero = 1; }
+            } else {
+                res.lo = base_int_lo(signed, bits);
+                res.hi = base_int_hi(signed, bits);
+            }
+        } else {
+            if a.lo >= 0 && blo > 0 && b.unbounded_u64 == 0 && bhi > 0 {
+                res.lo = 0;
+                res.hi = bhi - 1;
+            } else {
+                res.lo = base_int_lo(signed, bits);
+                res.hi = base_int_hi(signed, bits);
+            }
+        }
+        ret res;
+    }
+
+    // Arithmetic + - *
+    if a.is_wrap == 1 || b.is_wrap == 1 {
+        save mut wres: Ty = int_ty(signed, bits);
+        wres.is_wrap = 1;
+        ret wres;
+    }
+    if a.unbounded_u64 == 1 || b.unbounded_u64 == 1 {
+        fail_at(c, "cannot prove arithmetic does not overflow 64-bit register (narrow ranges)");
+    }
+    save alo: signed long = a.lo;
+    save ahi: signed long = a.hi;
+    save blo: signed long = b.lo;
+    save bhi: signed long = b.hi;
+    if op == 49 { // +
+        if alo >= -4500000000000000000 && alo <= 4500000000000000000
+            && ahi >= -4500000000000000000 && ahi <= 4500000000000000000
+            && blo >= -4500000000000000000 && blo <= 4500000000000000000
+            && bhi >= -4500000000000000000 && bhi <= 4500000000000000000 {
+            res.lo = alo + blo;
+            res.hi = ahi + bhi;
+        } else if alo >= 0 && alo <= 9223372036854775800 && ahi >= 0 && ahi <= 9223372036854775800
+            && blo >= 0 && blo <= 7 && bhi >= 0 && bhi <= 7 {
+            res.lo = alo + blo;
+            res.hi = ahi + bhi;
+        } else if alo >= 0 && alo <= 9223372036854775790 && ahi >= 0 && ahi <= 9223372036854775790
+            && blo >= 0 && blo <= 16 && bhi >= 0 && bhi <= 16 {
+            res.lo = alo + blo;
+            res.hi = ahi + bhi;
+        } else if alo >= 0 && alo <= 9000000000000000000 && ahi >= 0 && ahi <= 9000000000000000000
+            && blo >= 0 && blo <= 200000000000000000 && bhi >= 0 && bhi <= 200000000000000000 {
+            res.lo = alo + blo;
+            res.hi = ahi + bhi;
+        } else if blo >= 0 && blo <= 9000000000000000000 && bhi >= 0 && bhi <= 9000000000000000000
+            && alo >= 0 && alo <= 200000000000000000 && ahi >= 0 && ahi <= 200000000000000000 {
+            res.lo = alo + blo;
+            res.hi = ahi + bhi;
+        } else if blo == 1 && bhi == 1
+            && alo <= 9223372036854775806 && ahi <= 9223372036854775806 {
+            res.lo = alo + blo;
+            res.hi = ahi + bhi;
+        } else if blo >= 0 && blo <= 1000 && bhi >= 0 && bhi <= 1000
+            && alo >= -9223372036854775807 && alo <= 9223372036854774000
+            && ahi >= -9223372036854775807 && ahi <= 9223372036854774000 {
+            res.lo = alo + blo;
+            res.hi = ahi + bhi;
+        } else {
+            fail_at(c, "addition may overflow 64-bit register");
+        }
+    } else if op == 50 { // -
+        if alo >= -4500000000000000000 && alo <= 4500000000000000000
+            && ahi >= -4500000000000000000 && ahi <= 4500000000000000000
+            && blo >= -4500000000000000000 && blo <= 4500000000000000000
+            && bhi >= -4500000000000000000 && bhi <= 4500000000000000000 {
+            res.lo = alo - bhi;
+            res.hi = ahi - blo;
+        } else if blo == 1 && bhi == 1
+            && alo >= -9223372036854775806 && ahi >= -9223372036854775806 {
+            res.lo = alo - bhi;
+            res.hi = ahi - blo;
+        } else if blo >= 0 && blo <= 1000 && bhi >= 0 && bhi <= 1000
+            && alo >= -9223372036854774000 && ahi >= -9223372036854774000 {
+            res.lo = alo - bhi;
+            res.hi = ahi - blo;
+        } else {
+            fail_at(c, "subtraction may overflow 64-bit register");
+        }
+    } else { // *
+        if alo >= -3000000000 && alo <= 3000000000
+            && ahi >= -3000000000 && ahi <= 3000000000
+            && blo >= -3000000000 && blo <= 3000000000
+            && bhi >= -3000000000 && bhi <= 3000000000 {
+            save p1: signed long = alo * blo;
+            save p2: signed long = alo * bhi;
+            save p3: signed long = ahi * blo;
+            save p4: signed long = ahi * bhi;
+            res.lo = i_min2(i_min2(p1, p2), i_min2(p3, p4));
+            res.hi = i_max2(i_max2(p1, p2), i_max2(p3, p4));
+        } else if alo >= 0 && alo <= 922337203685477579 && ahi >= 0 && ahi <= 922337203685477579 && blo >= 0 && blo <= 10 && bhi >= 0 && bhi <= 10 {
+            res.lo = alo * blo;
+            res.hi = ahi * bhi;
+        } else {
+            fail_at(c, "multiplication may overflow 64-bit register");
+        }
+        if a.is_nonzero == 1 && b.is_nonzero == 1 { res.is_nonzero = 1; }
+    }
+    if res.lo > 0 || res.hi < 0 { res.is_nonzero = 1; }
+    note(c, "overflow check removed");
+    ret res;
+}
+
+// ===================== Control-Flow Narrowing =====================
+
+fn cmp_negate(op: byte) -> byte {
+    if op == 43 { ret 44; } // == -> !=
+    if op == 44 { ret 43; } // != -> ==
+    if op == 45 { ret 48; } // <  -> >=
+    if op == 46 { ret 47; } // <= -> >
+    if op == 47 { ret 46; } // >  -> <=
+    ret 45;                 // >= -> <
+}
+
+fn cmp_flip(op: byte) -> byte {
+    if op == 45 { ret 47; } // <  -> >
+    if op == 46 { ret 48; } // <= -> >=
+    if op == 47 { ret 45; } // >  -> <
+    if op == 48 { ret 46; } // >= -> <=
+    ret op;
+}
+
+fn apply_single_fact(c: mut Compiler, f: Fact) {
+    save other: Ty = get_ty(c, f.other_ty_id);
+    save olo: signed long = other.lo;
+    save ohi: signed long = other.hi;
+    save vid: long = f.var_id;
+    if vid == 999999 {
+        // __argc narrowing
+        if f.op == 47 && olo < 1048576 { // argc > k
+            if olo + 1 > c.min_argc { c.min_argc = olo + 1; }
+        } else if (f.op == 48 || f.op == 43) && olo > c.min_argc {
+            c.min_argc = olo;
+        }
+        ret;
+    }
+    if vid >= 512 { ret; }
+    save mut t: Ty = get_ty(c, c.vars[vid].cur_ty_id);
+    if t.kind != TyKind::Int || other.kind != TyKind::Int { ret; }
+    save tlo: signed long = t.lo;
+    save thi: signed long = t.hi;
+
+    if f.op == 45 { // x < other
+        if other.unbounded_u64 == 0 && ohi > -9223372036854775807 {
+            save nhi: signed long = ohi - 1;
+            if t.unbounded_u64 == 1 || nhi < thi {
+                t.hi = nhi;
+                t.unbounded_u64 = 0;
+            }
+        }
+        if other.len_fact_kind == LenFactKind::Is {
+            t.len_fact_kind = LenFactKind::Below; // Below
+            t.len_fact_id = other.len_fact_id;
+        }
+    } else if f.op == 46 { // x <= other
+        if other.unbounded_u64 == 0 {
+            if t.unbounded_u64 == 1 || ohi < thi {
+                t.hi = ohi;
+                t.unbounded_u64 = 0;
+            }
+        }
+        if other.len_fact_kind == LenFactKind::Is {
+            t.len_fact_kind = LenFactKind::Le; // Le
+            t.len_fact_id = other.len_fact_id;
+        }
+    } else if f.op == 47 { // x > other
+        if olo < 9223372036854775807 && olo + 1 > tlo {
+            t.lo = olo + 1;
+        }
+    } else if f.op == 48 { // x >= other
+        if olo > tlo {
+            t.lo = olo;
+        }
+    } else if f.op == 43 { // x == other
+        if olo > tlo { t.lo = olo; }
+        if other.unbounded_u64 == 0 && (t.unbounded_u64 == 1 || ohi < thi) {
+            t.hi = ohi;
+            t.unbounded_u64 = 0;
+        }
+        if other.len_fact_kind == LenFactKind::Is {
+            t.len_fact_kind = LenFactKind::Is;
+            t.len_fact_id = other.len_fact_id;
+        }
+    } else if f.op == 44 { // x != other
+        if other.unbounded_u64 == 0 && olo == ohi {
+            if olo == 0 { t.is_nonzero = 1; }
+            if olo == tlo && tlo < 9223372036854775807 { t.lo = tlo + 1; }
+            if t.unbounded_u64 == 0 && olo == thi && thi > -9223372036854775807 { t.hi = thi - 1; }
+        }
+    }
+    if t.lo > 0 || (t.unbounded_u64 == 0 && t.hi < 0) { t.is_nonzero = 1; }
+    c.vars[vid].cur_ty_id = intern_ty(c, t);
+}
+
+fn apply_facts_true(c: mut Compiler) {
+    save mut i: long in 0..257 = 0;
+    while i < c.fact_t_len && i < 256 {
+        save mut f: Fact = c.facts[i];
+        apply_single_fact(c, f);
+        i = i + 1;
+    }
+}
+
+fn apply_facts_false(c: mut Compiler) {
+    save mut i: long in 0..257 = 0;
+    while i < c.fact_f_len && i < 256 {
+        save mut f: Fact = c.facts_f[i];
+        apply_single_fact(c, f);
+        i = i + 1;
+    }
+}
+
+fn join_ty(a: Ty, b: Ty, decl: Ty) -> Ty {
+    if a.kind != b.kind || a.kind != TyKind::Int { ret decl; }
+    save mut t: Ty = a;
+    t.lo = i_min2(a.lo, b.lo);
+    if a.unbounded_u64 == 1 || b.unbounded_u64 == 1 {
+        t.hi = 9223372036854775807;
+        t.unbounded_u64 = 1;
+    } else {
+        t.hi = i_max2(a.hi, b.hi);
+        t.unbounded_u64 = 0;
+    }
+    if a.is_nonzero == 1 && b.is_nonzero == 1 { t.is_nonzero = 1; } else { t.is_nonzero = 0; }
+    if a.len_fact_kind != b.len_fact_kind || a.len_fact_id != b.len_fact_id {
+        t.len_fact_kind = LenFactKind::None;
+        t.len_fact_id = 0;
+    }
+    t.is_lit = 0;
+    ret t;
+}
+
+fn reset_loop_vars(c: mut Compiler) {
+    // At a loop head, mutable variables revert to their declared invariant types
+    save mut i: long in 0..513 = 0;
+    while i < c.var_len && i < 512 {
+        if c.vars[i].mutable == 1 {
+            c.vars[i].cur_ty_id = c.vars[i].decl_ty_id;
+        }
+        i = i + 1;
+    }
+}

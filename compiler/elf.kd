@@ -1,0 +1,80 @@
+// ===================== ELF64 Writer =====================
+
+fn put16(buf: mut [byte; 655360..655361], off: long, v: long) {
+    if off <= 655358 {
+        buf[off] = (v & 0xFF) as byte;
+        buf[off + 1] = ((v >> 8) & 0xFF) as byte;
+    }
+}
+
+fn put32(buf: mut [byte; 655360..655361], off: long, v: long) {
+    if off <= 655356 {
+        buf[off] = (v & 0xFF) as byte;
+        buf[off + 1] = ((v >> 8) & 0xFF) as byte;
+        buf[off + 2] = ((v >> 16) & 0xFF) as byte;
+        buf[off + 3] = ((v >> 24) & 0xFF) as byte;
+    }
+}
+
+fn put64(buf: mut [byte; 655360..655361], off: long, v: long) {
+    if off <= 655352 {
+        put32(buf, off, v & 0xFFFFFFFF);
+        put32(buf, off + 4, (v >> 32) & 0xFFFFFFFF);
+    }
+}
+
+fn build_and_write_elf(c: Compiler, out_path: [byte; ..4096]) {
+    save elf: mut [byte; 655360..655361] = alloc(byte, 655360);
+    save clen = c.code_len;
+    save rlen = c.rodata_len;
+    if clen > 524288 || rlen > 65536 { fail("output too large"); exit 1; }
+    save total = 120 + clen + rlen;
+
+    // ELF64 header (64 bytes)
+    elf[0] = 0x7F; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F';
+    elf[4] = 2; elf[5] = 1; elf[6] = 1; elf[7] = 0;
+    put16(elf, 16, 2);           // ET_EXEC
+    put16(elf, 18, 0x3E);        // x86-64
+    put32(elf, 20, 1);           // EV_CURRENT
+    put64(elf, 24, 0x400000 + 120); // entry = _start
+    put64(elf, 32, 64);          // phoff
+    put64(elf, 40, 0);           // shoff
+    put32(elf, 48, 0);           // flags
+    put16(elf, 52, 64);          // ehsize
+    put16(elf, 54, 56);          // phentsize
+    put16(elf, 56, 1);           // phnum
+
+    // Program header (56 bytes at offset 64)
+    put32(elf, 64, 1);           // PT_LOAD
+    put32(elf, 68, 5);           // PF_R | PF_X
+    put64(elf, 72, 0);           // p_offset
+    put64(elf, 80, 0x400000);    // p_vaddr
+    put64(elf, 88, 0x400000);    // p_paddr
+    put64(elf, 96, total as long);  // p_filesz
+    put64(elf, 104, total as long); // p_memsz
+    put64(elf, 112, 0x1000);     // p_align
+
+    // Copy code + rodata
+    save mut i: long in 0..524289 = 0;
+    while i < clen && i < 524288 {
+        elf[120 + i] = c.code[i];
+        i = i + 1;
+    }
+    save mut j: long in 0..65537 = 0;
+    while j < rlen && j < 65536 {
+        elf[120 + clen + j] = c.rodata[j];
+        j = j + 1;
+    }
+
+    if total <= 655360 {
+        save ok: bool = write_exec(out_path, elf[0..total]);
+        if !ok {
+            fail("failed to write output ELF");
+            exit 1;
+        }
+    } else {
+        fail("output too large");
+        exit 1;
+    }
+}
+

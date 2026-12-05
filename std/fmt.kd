@@ -1,0 +1,156 @@
+// ===================== std/fmt.kd =====================
+// Formatting and printing helpers for stdout and stderr.
+
+fn print_long(v: long) {
+    save digits: ascii = "0123456789";
+    if v == 0 {
+        print("0");
+        ret;
+    }
+    save mut buf: [byte; 24] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+    save mut n: long in 0..25 = 0;
+    save mut x: long = v;
+    while x > 0 && n < 24 {
+        if x < 9000000000000000000 {
+            save d: byte in 0..10 = (x % 10) as byte;
+            buf[n] = d;
+            x = x / 10;
+            n = n + 1;
+        } else {
+            break;
+        }
+    }
+    while n > 0 {
+        n = n - 1;
+        save d: byte = buf[n];
+        if d < 10 {
+            save di: long in 0..10 = d as long;
+            save di_end: long in 1..11 = di + 1;
+            if di <= di_end {
+                print(digits[di..di_end]);
+            }
+        }
+    }
+}
+
+fn eprint_long(v: long) {
+    save digits: ascii = "0123456789";
+    if v == 0 {
+        eprint("0");
+        ret;
+    }
+    save mut buf: [byte; 24] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+    save mut n: long in 0..25 = 0;
+    save mut x: long = v;
+    while x > 0 && n < 24 {
+        if x < 9000000000000000000 {
+            save d: byte in 0..10 = (x % 10) as byte;
+            buf[n] = d;
+            x = x / 10;
+            n = n + 1;
+        } else {
+            break;
+        }
+    }
+    while n > 0 {
+        n = n - 1;
+        save d: byte = buf[n];
+        if d < 10 {
+            save di: long in 0..10 = d as long;
+            save di_end: long in 1..11 = di + 1;
+            if di <= di_end {
+                eprint(digits[di..di_end]);
+            }
+        }
+    }
+}
+
+fn print_signed(v: signed long) {
+    if v < 0 {
+        print("-");
+        if v > -9223372036854775807 {
+            print_long((-v) as long);
+        }
+        ret;
+    }
+    print_long(v as long);
+}
+
+fn print_hex(v: long) {
+    save digits: ascii = "0123456789abcdef";
+    print("0x");
+    if v == 0 {
+        print("0");
+        ret;
+    }
+    save mut buf: [byte; 20] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+    save mut n: long in 0..21 = 0;
+    save mut x: long = v;
+    while x > 0 && n < 20 {
+        save d: byte in 0..16 = (x & 15) as byte;
+        buf[n] = d;
+        x = x >> 4;
+        n = n + 1;
+    }
+    while n > 0 {
+        n = n - 1;
+        save d: byte = buf[n];
+        if d < 16 {
+            save di: long in 0..16 = d as long;
+            save di_end: long in 1..17 = di + 1;
+            if di <= di_end {
+                print(digits[di..di_end]);
+            }
+        }
+    }
+}
+
+fn print_bool(b: bool) {
+    if b {
+        print("true");
+    } else {
+        print("false");
+    }
+}
+
+fn eprint_ascii_bytes(buf: [byte; ..], start: long, slen: long) {
+    save tbl: ascii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    save mut i: long = 0;
+    while i < slen && i < 1048576 {
+        if start < 1048576 {
+            save idx: long = start + i;
+            if idx < len(buf) {
+                save b: byte = buf[idx];
+                if b >= 32 && b < 127 {
+                    save ti: long in 0..95 = (b - 32) as long;
+                    save te: long in 1..96 = ti + 1;
+                    if ti <= te { eprint(tbl[ti..te]); }
+                } else if b == '\t' {
+                    eprint(" ");
+                }
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn print_ascii_bytes(buf: [byte; ..], start: long, slen: long) {
+    save tbl: ascii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    save mut i: long = 0;
+    while i < slen && i < 1048576 {
+        if start < 1048576 {
+            save idx: long = start + i;
+            if idx < len(buf) {
+                save b: byte = buf[idx];
+                if b >= 32 && b < 127 {
+                    save ti: long in 0..95 = (b - 32) as long;
+                    save te: long in 1..96 = ti + 1;
+                    if ti <= te { print(tbl[ti..te]); }
+                } else if b == '\t' {
+                    print(" ");
+                }
+            }
+        }
+        i = i + 1;
+    }
+}

@@ -1,0 +1,150 @@
+// Self-hosted Kind compiler (written in Kind, split into modules).
+// Usage: kind [--explain] [--test] [-o <out>] <file.kd>
+// Emits a static x86-64 Linux ELF64 executable directly (no external assembler or linker).
+
+import "../std/fmt.kd";
+import "../std/ascii.kd";
+import "types.kd";
+import "loader.kd";
+import "emit.kd";
+import "net.kd";
+import "lex.kd";
+import "check.kd";
+import "opt.kd";
+import "parse.kd";
+import "calls.kd";
+import "expr.kd";
+import "stmt.kd";
+import "hir.kd";
+import "hir_opt.kd";
+import "lir.kd";
+import "codegen.kd";
+import "elf.kd";
+
+// ===================== CLI Entry Point =====================
+
+save n_args = argc();
+if n_args < 2 {
+    fail("Usage: kind [--explain] [--test] [-o <out>] <file.kd>");
+    exit 1;
+}
+
+save mut in_path: [byte; ..4096] = arg(1);
+save default_out: [byte; 5] = ['a', '.', 'o', 'u', 't'];
+save mut out_path: [byte; ..4096] = default_out;
+save mut explain_flag: byte = 0;
+save mut test_flag: byte = 0;
+save mut ai: long = 1;
+while ai < n_args {
+    save a: [byte; ..4096] = arg(ai);
+    if len(a) == 2 && src_at(a, 0) == '-' && src_at(a, 1) == 'o' {
+        ai = ai + 1;
+        if ai < n_args {
+            out_path = arg(ai);
+        } else {
+            fail("-o requires an output path");
+            exit 1;
+        }
+    } else if len(a) == 9 && span_eq_str(a, 0, 9, "--explain") {
+        explain_flag = 1;
+    } else if len(a) == 6 && span_eq_str(a, 0, 6, "--test") {
+        test_flag = 1;
+    } else {
+        in_path = a;
+    }
+    ai = ai + 1;
+}
+
+save mut loader: Loader = Loader {
+    buf: alloc(byte, 524288),
+    buf_len: 0,
+    cur_line: 1,
+    seen_buf: alloc(byte, 65536),
+    seen_buf_len: 0,
+    seen_starts: alloc(long, 256),
+    seen_lens: alloc(long, 256),
+    seen_cnt: 0,
+    spans: alloc(FileSpan, 256),
+    span_cnt: 0,
+};
+
+load_file_rec(loader, in_path);
+save total_src_len = loader.buf_len;
+if total_src_len == 0 {
+    fail("failed to read input file (or file is empty)");
+    exit 1;
+}
+
+save mut compiler: Compiler = Compiler {
+    src: loader.buf[0..total_src_len],
+    file_paths: loader.seen_buf[0..loader.seen_buf_len],
+    file_spans: loader.spans,
+    file_span_len: loader.span_cnt,
+    toks: alloc(Tok, 262144),
+    tok_len: 0,
+    pos: 0,
+    tys: alloc(Ty, 65536),
+    ty_len: 0,
+    code: alloc(byte, 524288),
+    code_len: 0,
+    rodata: alloc(byte, 65536),
+    rodata_len: 0,
+    fixups: alloc(Fixup, 65536),
+    fixup_len: 0,
+    structs: alloc(StructInfo, 256),
+    struct_len: 0,
+    fields: alloc(FieldInfo, 2048),
+    field_len: 0,
+    enums: alloc(EnumInfo, 128),
+    enum_len: 0,
+    variants: alloc(VariantInfo, 1024),
+    variant_len: 0,
+    fns: alloc(FnInfo, 512),
+    fn_len: 0,
+    params: alloc(ParamInfo, 4096),
+    param_len: 0,
+    reqs: alloc(ReqInfo, 1024),
+    req_len: 0,
+    len_le_a: alloc(long, 32),
+    len_le_b: alloc(long, 32),
+    len_le_cnt: 0,
+    vars: alloc(VarInfo, 512),
+    var_len: 0,
+    loops: alloc(LoopInfo, 64),
+    loop_depth: 0,
+    breaks: alloc(long, 1024),
+    break_len: 0,
+    conts: alloc(long, 1024),
+    cont_len: 0,
+    facts: alloc(Fact, 256),
+    fact_t_len: 0,
+    fact_f_len: 0,
+    facts_f: alloc(Fact, 256),
+    next_slot: 0,
+    max_slot: 0,
+    alloca_bytes: 0,
+    has_sret: 0,
+    sret_slot: 0,
+    sret_size: 0,
+    cur_ret_ty_id: 0,
+    in_main: 1,
+    has_path_buf: 0,
+    path_buf_off: 0,
+    min_argc: 0,
+    explain: explain_flag,
+    test_mode: test_flag,
+    ieee_ctx: 0,
+    in_cond_var: 999999,
+    expr_root_id: 999999,
+    expr_field_off: 999999,
+    expr_has_range: 0,
+    expr_sub_lo: 0,
+    expr_sub_hi: 0,
+    reg_count: 0,
+};
+
+lex(compiler);
+prescan_decls(compiler);
+compile_all(compiler);
+build_and_write_elf(compiler, out_path);
+exit 0;

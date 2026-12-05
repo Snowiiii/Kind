@@ -1,0 +1,776 @@
+// ===================== Builtins, Calls & Preconditions =====================
+
+fn check_path_ty(c: Compiler, pt: Ty) {
+    if pt.kind != TyKind::Slice && pt.kind != TyKind::Array { fail_at(c, "file path must be ascii[..4096] or [byte; ..4096]"); }
+    if pt.is_text == TextKind::Utf8 { fail_at(c, "file path cannot be utf8, use ascii or [byte; ..]"); }
+    if pt.len_hi > 4095 { fail_at(c, "file path must be proven at most 4095 bytes"); }
+}
+
+fn compile_builtin_call(c: mut Compiler, name_start: long, name_len: long) -> Ty {
+    save src: [byte; ..] = c.src;
+    if span_eq_str(src, name_start, name_len, "print") || span_eq_str(src, name_start, name_len, "eprint") {
+        save mut fd: long = 1;
+        if span_eq_str(src, name_start, name_len, "eprint") { fd = 2; }
+        save st: Ty = compile_expr(c);
+        expect(c, 31, "expected `)`");
+        if st.is_text == TextKind::None { fail_at(c, "print/eprint expects an ascii or utf8 string"); }
+        emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC6);
+        emit_sys_write(c, fd);
+        ret empty_ty();
+    }
+    if span_eq_str(src, name_start, name_len, "len") || span_eq_str(src, name_start, name_len, "chars") {
+        save st: Ty = compile_expr(c);
+        expect(c, 31, "expected `)`");
+        if st.kind != TyKind::Slice && st.kind != TyKind::Array { fail_at(c, "len/chars expects an array, slice, or string"); }
+        if span_eq_str(src, name_start, name_len, "chars") && st.is_text == TextKind::Utf8 && st.len_lo != st.len_hi {
+            fail_at(c, "chars() on runtime-sized utf8 needs a runtime scan");
+        }
+        emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xD0); // mov rax, rdx
+        save mut res: Ty = int_ty(0, 64);
+        res.lo = usize_to_i64(st.len_lo);
+        res.hi = usize_to_i64(st.len_hi);
+        res.unbounded_u64 = 0;
+        if res.lo > 0 { res.is_nonzero = 1; }
+        if st.len_fact_kind == LenFactKind::Is {
+            res.len_fact_kind = LenFactKind::Is;
+            res.len_fact_id = st.len_fact_id;
+        }
+        ret res;
+    }
+    if span_eq_str(src, name_start, name_len, "argc") {
+        expect(c, 31, "expected `)`");
+        emit8(c, 0x49); emit8(c, 0x8B); emit8(c, 0x07); // mov rax, [r15]
+        save mut res: Ty = int_ty(0, 64);
+        res.lo = 0;
+        res.hi = 1048575;
+        res.unbounded_u64 = 0;
+        res.len_fact_kind = LenFactKind::Is;
+        res.len_fact_id = 999999; // ARGC_LEN_ID
+        ret res;
+    }
+    if span_eq_str(src, name_start, name_len, "arg") {
+        save it: Ty = compile_expr(c);
+        expect(c, 31, "expected `)`");
+        if it.kind != TyKind::Int || it.lo < 0 { fail_at(c, "arg index must be a non-negative integer"); }
+        save proven: bool = (it.len_fact_kind == LenFactKind::Below && it.len_fact_id == 999999)
+            || (it.unbounded_u64 == 0 && it.hi < c.min_argc);
+        if !proven {
+            fail_at(c, "cannot prove arg index < argc(); check `if i < argc()` first");
+        }
+        note(c, "bounds check removed: arg index proven < argc()");
+        emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC1);
+        emit8(c, 0x49); emit8(c, 0x8B); emit8(c, 0x44); emit8(c, 0xCF); emit8(c, 0x08);
+        emit_mov_r64_imm(c, 1, 0);
+        save lp: long = c.code_len;
+        emit8(c, 0x48); emit8(c, 0x81); emit8(c, 0xF9); emit32(c, 4095);
+        save jae: long = emit_jcc_placeholder(c, 3);
+        emit8(c, 0x0F); emit8(c, 0xB6); emit8(c, 0x14); emit8(c, 0x08);
+        emit8(c, 0x83); emit8(c, 0xFA); emit8(c, 0x00);
+        save je: long = emit_jcc_placeholder(c, 4);
+        emit8(c, 0x48); emit8(c, 0x83); emit8(c, 0xC1); emit8(c, 0x01);
+        emit_jmp_to(c, lp);
+        patch_jmp(c, jae, c.code_len);
+        patch_jmp(c, je, c.code_len);
+        emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xCA);
+        save eid = intern_ty(c, int_ty(0, 8));
+        save mut res: Ty = empty_ty();
+        res.kind = TyKind::Slice; res.bits = 64; res.elem_ty_id = eid; res.elem_size = 1;
+        res.len_lo = 0; res.len_hi = 4095;
+        ret res;
+    }
+    if span_eq_str(src, name_start, name_len, "read_file") {
+        save pt: Ty = compile_expr(c);
+        expect(c, 31, "expected `)`");
+        check_path_ty(c, pt);
+        emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC6);
+        emit_sys_read_file(c);
+        save eid = intern_ty(c, int_ty(0, 8));
+        save mut res: Ty = empty_ty();
+        res.kind = TyKind::Slice; res.bits = 64; res.elem_ty_id = eid; res.elem_size = 1;
+        res.len_lo = 0; res.len_hi = 1073741824;
+        ret res;
+    }
+    if span_eq_str(src, name_start, name_len, "write_file") || span_eq_str(src, name_start, name_len, "write_exec") {
+        save mut mode: long = 420;
+        if span_eq_str(src, name_start, name_len, "write_exec") { mode = 493; }
+        save pt: Ty = compile_expr(c);
+        check_path_ty(c, pt);
+        save ps: long = alloc_slot(c);
+        save pls: long = alloc_slot(c);
+        emit_store_slot(c, ps, 0);
+        emit_store_slot(c, pls, 2);
+        expect(c, 37, "expected `,` in write_file");
+        save dt: Ty = compile_expr(c);
+        if dt.kind != TyKind::Slice && dt.kind != TyKind::Array { fail_at(c, "write_file data must be a byte slice or string"); }
+        save ds: long = alloc_slot(c);
+        save dls: long = alloc_slot(c);
+        emit_store_slot(c, ds, 0);
+        emit_store_slot(c, dls, 2);
+        expect(c, 31, "expected `)`");
+        emit_sys_write_file(c, ps, pls, ds, dls, mode);
+        ret bool_ty();
+    }
+    if span_eq_str(src, name_start, name_len, "bits") {
+        save t: Ty = compile_expr(c);
+        expect(c, 31, "expected `)`");
+        if (t.kind != TyKind::Int && t.kind != TyKind::Float) || t.is_lit == 1 {
+            fail_at(c, "`bits` expects a typed integer or float");
+        }
+        if t.kind == TyKind::Int && t.signed == 1 {
+            if t.bits == 8 { emit8(c, 0x48); emit8(c, 0x25); emit32(c, 0xFF); }
+            else if t.bits == 16 { emit8(c, 0x48); emit8(c, 0x25); emit32(c, 0xFFFF); }
+            else if t.bits == 32 { emit8(c, 0x89); emit8(c, 0xC0); }
+        }
+        ret int_ty(0, t.bits);
+    }
+    if span_eq_str(src, name_start, name_len, "alloc") {
+        save elem: Ty = parse_type(c);
+        expect(c, 37, "expected `,` in alloc");
+        save cnt: Ty = compile_expr(c);
+        expect(c, 31, "expected `)`");
+        save esz: long = ty_elem_size(elem);
+        if esz == 0 || elem.kind == TyKind::Slice || elem.kind == TyKind::Array {
+            fail_at(c, "cannot alloc elements of this type");
+        }
+        if !is_zero_valid_ty(c, elem) {
+            fail_at(c, "cannot zero-initialize type in alloc: 0 is not a valid value");
+        }
+        if cnt.kind != TyKind::Int || cnt.lo < 0 || cnt.unbounded_u64 == 1 {
+            fail_at(c, "alloc count must be a bounded non-negative integer");
+        }
+        save cnt_hi_u: long = i64_to_usize(cnt.hi);
+        if cnt_hi_u > 1073741824 || esz > 65536 || cnt_hi_u * esz > 1073741824 {
+            fail_at(c, "alloc size may exceed 1 GiB limit");
+        }
+        save ls: long = alloc_slot(c);
+        emit_store_slot(c, ls, 0);
+        emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC6);
+        if esz > 1 {
+            emit_mov_r64_imm(c, 2, esz as long);
+            emit8(c, 0x48); emit8(c, 0x0F); emit8(c, 0xAF); emit8(c, 0xF2);
+        }
+        emit_sys_alloc(c);
+        emit_load_slot(c, 2, ls);
+        save eid = intern_ty(c, elem);
+        save mut res: Ty = empty_ty();
+        res.kind = TyKind::Slice; res.bits = 64; res.mutable = 1; res.is_owned = 1;
+        res.elem_ty_id = eid; res.elem_size = esz;
+        res.len_lo = i64_to_usize(cnt.lo);
+        res.len_hi = cnt_hi_u;
+        note(c, "alloc proven zero-valid and within bounds");
+        ret res;
+    }
+    if span_eq_str(src, name_start, name_len, "free") {
+        save vname: Tok = expect_ident(c);
+        expect(c, 31, "expected `)` in free");
+        save vi: long = find_var(c, vname.start, vname.len);
+        if vi >= 512 { fail_at(c, "unknown variable in free()"); exit 1; }
+        if c.vars[vi].owned == 0 {
+            fail_at(c, "cannot free non-owned buffer; only alloc() buffers can be freed");
+        }
+        if c.vars[vi].freed == 1 {
+            fail_at(c, "double free: buffer was already freed");
+        }
+        save ld = c.loop_depth;
+        if ld > 0 {
+            save ldi: long in 0..64 = ld - 1;
+            if vi < c.loops[ldi].var_start {
+                fail_at(c, "cannot free outer variable inside a loop (would double-free)");
+            }
+        }
+        save vt: Ty = get_ty(c, c.vars[vi].decl_ty_id);
+        emit_load_slot(c, 7, c.vars[vi].slot);     // rdi = ptr
+        emit_load_slot(c, 6, c.vars[vi].len_slot); // rsi = len
+        if vt.elem_size > 1 {
+            emit_mov_r64_imm(c, 2, vt.elem_size);
+            emit8(c, 0x48); emit8(c, 0x0F); emit8(c, 0xAF); emit8(c, 0xF2); // imul rsi, rdx
+        }
+        emit_sys_free(c);
+        c.vars[vi].freed = 1;
+        note(c, "memory proven live and owned: free() safe");
+        ret empty_ty();
+    }
+    if span_eq_str(src, name_start, name_len, "realloc") {
+        save vname: Tok = expect_ident(c);
+        expect(c, 37, "expected `,` in realloc");
+        save vi: long = find_var(c, vname.start, vname.len);
+        if vi >= 512 { fail_at(c, "unknown variable in realloc()"); exit 1; }
+        if c.vars[vi].owned == 0 {
+            fail_at(c, "cannot realloc non-owned buffer; only alloc() buffers can be reallocated");
+        }
+        if c.vars[vi].freed == 1 {
+            fail_at(c, "use after free: buffer was already freed or moved");
+        }
+        save ld = c.loop_depth;
+        if ld > 0 {
+            save ldi: long in 0..64 = ld - 1;
+            if vi < c.loops[ldi].var_start {
+                fail_at(c, "cannot realloc outer variable inside a loop");
+            }
+        }
+        save cnt: Ty = compile_expr(c);
+        expect(c, 31, "expected `)` in realloc");
+        if cnt.kind != TyKind::Int || cnt.lo < 0 || cnt.unbounded_u64 == 1 {
+            fail_at(c, "realloc count must be a bounded non-negative integer");
+        }
+        save vt: Ty = get_ty(c, c.vars[vi].decl_ty_id);
+        save esz: long = vt.elem_size;
+        save cnt_hi_u: long = i64_to_usize(cnt.hi);
+        if cnt_hi_u > 1073741824 || esz > 65536 || cnt_hi_u * esz > 1073741824 {
+            fail_at(c, "realloc size may exceed 1 GiB limit");
+        }
+        save nls: long = alloc_slot(c);
+        emit_store_slot(c, nls, 0); // save new_len
+        emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC2); // rdx = new_len
+        emit_load_slot(c, 7, c.vars[vi].slot);     // rdi = old_ptr
+        emit_load_slot(c, 6, c.vars[vi].len_slot); // rsi = old_len
+        if esz > 1 {
+            emit_mov_r64_imm(c, 1, esz);
+            emit8(c, 0x48); emit8(c, 0x0F); emit8(c, 0xAF); emit8(c, 0xF1); // imul rsi, rcx
+            emit8(c, 0x48); emit8(c, 0x0F); emit8(c, 0xAF); emit8(c, 0xD1); // imul rdx, rcx
+        }
+        emit_sys_realloc(c);
+        emit_load_slot(c, 2, nls); // rdx = new_len
+        c.vars[vi].freed = 1; // old buffer moved!
+        save mut res: Ty = vt;
+        res.is_owned = 1;
+        res.len_lo = i64_to_usize(cnt.lo);
+        res.len_hi = cnt_hi_u;
+        res.len_fact_kind = LenFactKind::None;
+        note(c, "realloc proven live and within bounds: old handle moved");
+        ret res;
+    }
+    if span_eq_str(src, name_start, name_len, "tcp_listen") {
+        save pt: Ty = compile_expr(c);
+        expect(c, 31, "expected `)` in tcp_listen");
+        if pt.kind != TyKind::Int || pt.lo < 0 || pt.unbounded_u64 == 1 || pt.hi > 65535 {
+            fail_at(c, "tcp_listen port must be proven in 0..65536");
+        }
+        emit_sys_tcp_listen(c);
+        ret int_ty(1, 32);
+    }
+    if span_eq_str(src, name_start, name_len, "tcp_connect") {
+        save it: Ty = compile_expr(c);
+        if it.kind != TyKind::Int || it.lo < 0 { fail_at(c, "tcp_connect ip must be non-negative int"); }
+        save ip_slot: long = alloc_slot(c);
+        emit_store_slot(c, ip_slot, 0);
+        expect(c, 37, "expected `,` in tcp_connect");
+        save pt: Ty = compile_expr(c);
+        expect(c, 31, "expected `)` in tcp_connect");
+        if pt.kind != TyKind::Int || pt.lo < 0 || pt.unbounded_u64 == 1 || pt.hi > 65535 {
+            fail_at(c, "tcp_connect port must be proven in 0..65536");
+        }
+        save p_slot: long = alloc_slot(c);
+        emit_store_slot(c, p_slot, 0);
+        emit_sys_tcp_connect(c, ip_slot, p_slot);
+        ret int_ty(1, 32);
+    }
+    if span_eq_str(src, name_start, name_len, "tcp_accept") {
+        save ft: Ty = compile_expr(c);
+        expect(c, 31, "expected `)` in tcp_accept");
+        if ft.kind != TyKind::Int || ft.lo < 0 { fail_at(c, "tcp_accept fd must be non-negative int"); }
+        emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC7); // rdi = fd
+        emit_sys_tcp_accept(c);
+        ret int_ty(1, 32);
+    }
+    if span_eq_str(src, name_start, name_len, "fd_read") {
+        save ft: Ty = compile_expr(c);
+        if ft.kind != TyKind::Int || ft.lo < 0 { fail_at(c, "fd_read fd must be non-negative int"); }
+        save fs: long = alloc_slot(c);
+        emit_store_slot(c, fs, 0);
+        expect(c, 37, "expected `,` in fd_read");
+        save bt: Ty = compile_expr(c);
+        expect(c, 31, "expected `)` in fd_read");
+        if (bt.kind != TyKind::Slice && bt.kind != TyKind::Array) || bt.mutable == 0 || bt.elem_size != 1 {
+            fail_at(c, "fd_read expects a mutable byte buffer");
+        }
+        emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC6); // rsi = ptr (rdx already = len)
+        emit_load_slot(c, 7, fs); // rdi = fd
+        emit_sys_fd_read(c);
+        ret int_ty(1, 64);
+    }
+    if span_eq_str(src, name_start, name_len, "fd_write") {
+        save ft: Ty = compile_expr(c);
+        if ft.kind != TyKind::Int || ft.lo < 0 { fail_at(c, "fd_write fd must be non-negative int"); }
+        save fs: long = alloc_slot(c);
+        emit_store_slot(c, fs, 0);
+        expect(c, 37, "expected `,` in fd_write");
+        save bt: Ty = compile_expr(c);
+        expect(c, 31, "expected `)` in fd_write");
+        if (bt.kind != TyKind::Slice && bt.kind != TyKind::Array) || bt.elem_size != 1 {
+            fail_at(c, "fd_write expects a byte slice or string");
+        }
+        emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC6); // rsi = ptr (rdx already = len)
+        emit_load_slot(c, 7, fs); // rdi = fd
+        emit_sys_fd_write(c);
+        ret int_ty(1, 64);
+    }
+    if span_eq_str(src, name_start, name_len, "fd_close") {
+        save ft: Ty = compile_expr(c);
+        expect(c, 31, "expected `)` in fd_close");
+        if ft.kind != TyKind::Int || ft.lo < 0 { fail_at(c, "fd_close fd must be non-negative int"); }
+        emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC7);
+        emit_sys_fd_close(c);
+        ret empty_ty();
+    }
+    if span_eq_str(src, name_start, name_len, "epoll_create") {
+        expect(c, 31, "expected `)` in epoll_create");
+        emit_sys_epoll_create(c);
+        ret int_ty(1, 32);
+    }
+    if span_eq_str(src, name_start, name_len, "epoll_ctl") {
+        save t1: Ty = compile_expr(c);
+        if t1.kind != TyKind::Int || t1.lo < 0 { fail_at(c, "epoll_ctl epfd must be non-negative int"); }
+        save s1: long = alloc_slot(c); emit_store_slot(c, s1, 0);
+        expect(c, 37, "expected `,` in epoll_ctl");
+        save t2: Ty = compile_expr(c);
+        if t2.kind != TyKind::Int || t2.lo < 0 { fail_at(c, "epoll_ctl op must be non-negative int"); }
+        save s2: long = alloc_slot(c); emit_store_slot(c, s2, 0);
+        expect(c, 37, "expected `,` in epoll_ctl");
+        save t3: Ty = compile_expr(c);
+        if t3.kind != TyKind::Int || t3.lo < 0 { fail_at(c, "epoll_ctl fd must be non-negative int"); }
+        save s3: long = alloc_slot(c); emit_store_slot(c, s3, 0);
+        expect(c, 37, "expected `,` in epoll_ctl");
+        save t4: Ty = compile_expr(c);
+        expect(c, 31, "expected `)` in epoll_ctl");
+        if t4.kind != TyKind::Int || t4.lo < 0 { fail_at(c, "epoll_ctl events must be non-negative int"); }
+        save s4: long = alloc_slot(c); emit_store_slot(c, s4, 0);
+        emit_sys_epoll_ctl(c, s1, s2, s3, s4);
+        ret int_ty(1, 32);
+    }
+    if span_eq_str(src, name_start, name_len, "epoll_wait") {
+        save t1: Ty = compile_expr(c);
+        if t1.kind != TyKind::Int || t1.lo < 0 { fail_at(c, "epoll_wait epfd must be non-negative int"); }
+        save s1: long = alloc_slot(c); emit_store_slot(c, s1, 0);
+        expect(c, 37, "expected `,` in epoll_wait");
+        save bt: Ty = compile_expr(c);
+        if (bt.kind != TyKind::Slice && bt.kind != TyKind::Array) || bt.mutable == 0 || bt.elem_size != 4 {
+            fail_at(c, "epoll_wait expects a mutable [int; ..] output buffer");
+        }
+        save bp: long = alloc_slot(c); save bl: long = alloc_slot(c);
+        emit_store_slot(c, bp, 0); emit_store_slot(c, bl, 2);
+        expect(c, 37, "expected `,` in epoll_wait");
+        save tt: Ty = compile_expr(c);
+        expect(c, 31, "expected `)` in epoll_wait");
+        if tt.kind != TyKind::Int { fail_at(c, "epoll_wait timeout must be an integer"); }
+        save ts: long = alloc_slot(c); emit_store_slot(c, ts, 0);
+        emit_sys_epoll_wait(c, s1, bp, bl, ts);
+        ret int_ty(1, 32);
+    }
+    if span_eq_str(src, name_start, name_len, "clock_ns") {
+        expect(c, 31, "expected `)` in clock_ns");
+        emit_sys_clock_ns(c);
+        ret int_ty(0, 64);
+    }
+    if span_eq_str(src, name_start, name_len, "sleep_ms") {
+        save mt: Ty = compile_expr(c);
+        expect(c, 31, "expected `)` in sleep_ms");
+        if mt.kind != TyKind::Int || mt.lo < 0 { fail_at(c, "sleep_ms expects non-negative ms"); }
+        emit_sys_sleep_ms(c);
+        ret empty_ty();
+    }
+    if span_eq_str(src, name_start, name_len, "random_bytes") {
+        save bt: Ty = compile_expr(c);
+        expect(c, 31, "expected `)` in random_bytes");
+        if (bt.kind != TyKind::Slice && bt.kind != TyKind::Array) || bt.mutable == 0 || bt.elem_size != 1 {
+            fail_at(c, "random_bytes expects a mutable byte buffer");
+        }
+        emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC7); // rdi = ptr
+        emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xD6); // rsi = len
+        emit_sys_random_bytes(c);
+        ret int_ty(1, 64);
+    }
+    fail_at(c, "unknown builtin");
+    exit 1;
+}
+
+fn is_builtin(src: [byte; ..], s: long, l: long) -> bool {
+    ret span_eq_str(src, s, l, "print")
+        || span_eq_str(src, s, l, "eprint")
+        || span_eq_str(src, s, l, "len")
+        || span_eq_str(src, s, l, "chars")
+        || span_eq_str(src, s, l, "argc")
+        || span_eq_str(src, s, l, "arg")
+        || span_eq_str(src, s, l, "read_file")
+        || span_eq_str(src, s, l, "write_file")
+        || span_eq_str(src, s, l, "write_exec")
+        || span_eq_str(src, s, l, "bits")
+        || span_eq_str(src, s, l, "alloc")
+        || span_eq_str(src, s, l, "free")
+        || span_eq_str(src, s, l, "realloc")
+        || span_eq_str(src, s, l, "tcp_listen")
+        || span_eq_str(src, s, l, "tcp_connect")
+        || span_eq_str(src, s, l, "tcp_accept")
+        || span_eq_str(src, s, l, "fd_read")
+        || span_eq_str(src, s, l, "fd_write")
+        || span_eq_str(src, s, l, "fd_close")
+        || span_eq_str(src, s, l, "epoll_create")
+        || span_eq_str(src, s, l, "epoll_ctl")
+        || span_eq_str(src, s, l, "epoll_wait")
+        || span_eq_str(src, s, l, "clock_ns")
+        || span_eq_str(src, s, l, "sleep_ms")
+        || span_eq_str(src, s, l, "random_bytes");
+}
+
+fn req_operand_ty(arg_tys: [Ty; 32..33], is_len: byte, param_idx: long in 0..64, cval: signed long) -> Ty {
+    if is_len == 2 {
+        save mut ct: Ty = int_ty(1, 64);
+        ct.lo = cval;
+        ct.hi = cval;
+        ct.unbounded_u64 = 0;
+        if cval != 0 { ct.is_nonzero = 1; }
+        ret ct;
+    }
+    if param_idx < 32 {
+        save at: Ty = arg_tys[param_idx];
+        if is_len == 1 {
+            save mut lt: Ty = int_ty(0, 64);
+            lt.lo = usize_to_i64(at.len_lo);
+            lt.hi = usize_to_i64(at.len_hi);
+            lt.unbounded_u64 = 0;
+            if lt.lo > 0 { lt.is_nonzero = 1; }
+            if at.len_fact_kind == LenFactKind::Is {
+                lt.len_fact_kind = LenFactKind::Is;
+                lt.len_fact_id = at.len_fact_id;
+            }
+            ret lt;
+        }
+        ret at;
+    }
+    ret int_ty(1, 64);
+}
+
+fn check_fn_requires(c: Compiler, fid: long in 0..512, arg_tys: [Ty; 32..33]) {
+    save rstart: long = c.fns[fid].req_start;
+    save rcnt: long = c.fns[fid].req_count;
+    if rcnt == 0 || rstart >= 1024 { ret; }
+    save mut i: long in 0..65 = 0;
+    while i < rcnt && i < 64 {
+        save ri: long = rstart + i;
+        if ri >= 1024 { break; }
+        save req: ReqInfo = c.reqs[ri];
+        save lt: Ty = req_operand_ty(arg_tys, req.lhs_is_len, req.lhs_param, 0);
+        save rt: Ty = req_operand_ty(arg_tys, req.rhs_is_len, req.rhs_param, req.rhs_const);
+        save mut proven: bool = false;
+        if fold_range_cmp(req.op, lt, rt) == FoldResult::AlwaysTrue {
+            proven = true;
+        }
+        if !proven && req.op == 44 && lt.is_nonzero == 1 && rt.lo == 0 && rt.hi == 0 && rt.unbounded_u64 == 0 {
+            proven = true;
+        }
+        if !proven && rt.len_fact_kind == LenFactKind::Is && lt.len_fact_id == rt.len_fact_id {
+            if req.op == 45 && lt.len_fact_kind == LenFactKind::Below { proven = true; }
+            if req.op == 46 && lt.len_fact_kind != LenFactKind::None { proven = true; }
+            if req.op == 43 && lt.len_fact_kind == LenFactKind::Is { proven = true; }
+        }
+        if !proven && lt.len_fact_kind == LenFactKind::Is && lt.len_fact_id == rt.len_fact_id {
+            if req.op == 47 && rt.len_fact_kind == LenFactKind::Below { proven = true; }
+            if req.op == 48 && rt.len_fact_kind != LenFactKind::None { proven = true; }
+        }
+        if !proven && lt.len_fact_kind == LenFactKind::Is && rt.len_fact_kind == LenFactKind::Is {
+            if req.op == 46 && has_len_le(c, lt.len_fact_id, rt.len_fact_id) { proven = true; }
+            if req.op == 48 && has_len_le(c, rt.len_fact_id, lt.len_fact_id) { proven = true; }
+        }
+        if !proven {
+            fail_at(c, "cannot prove function precondition (`requires`)");
+        }
+        note(c, "precondition proven at call site: requires clause satisfied");
+        i = i + 1;
+    }
+}
+
+fn apply_fn_requires(c: mut Compiler, fid: long in 0..512) {
+    save rstart: long = c.fns[fid].req_start;
+    save rcnt: long = c.fns[fid].req_count;
+    if rcnt == 0 || rstart >= 1024 { ret; }
+    save mut i: long in 0..65 = 0;
+    while i < rcnt && i < 64 {
+        save ri: long = rstart + i;
+        if ri >= 1024 { break; }
+        save req: ReqInfo = c.reqs[ri];
+        save lp: long in 0..64 = req.lhs_param;
+        save rp: long in 0..64 = req.rhs_param;
+        if req.lhs_is_len == 0 && lp < c.var_len {
+            save mut rhs_ty: Ty = int_ty(1, 64);
+            if req.rhs_is_len == 2 {
+                rhs_ty.lo = req.rhs_const;
+                rhs_ty.hi = req.rhs_const;
+                rhs_ty.unbounded_u64 = 0;
+                if req.rhs_const != 0 { rhs_ty.is_nonzero = 1; }
+            } else if req.rhs_is_len == 1 && rp < c.var_len {
+                save st: Ty = get_ty(c, c.vars[rp].cur_ty_id);
+                rhs_ty = int_ty(0, 64);
+                rhs_ty.lo = usize_to_i64(st.len_lo);
+                rhs_ty.hi = usize_to_i64(st.len_hi);
+                rhs_ty.unbounded_u64 = 0;
+                rhs_ty.len_fact_kind = LenFactKind::Is;
+                rhs_ty.len_fact_id = c.vars[rp].len_slot;
+            } else if rp < c.var_len {
+                rhs_ty = get_ty(c, c.vars[rp].cur_ty_id);
+                rhs_ty.len_fact_kind = LenFactKind::Is;
+                rhs_ty.len_fact_id = c.vars[rp].slot;
+            }
+            save rtid = intern_ty(c, rhs_ty);
+            apply_single_fact(c, Fact { var_id: lp, op: req.op, other_ty_id: rtid });
+            if req.rhs_is_len == 0 && rp < c.var_len {
+                save mut lhs_ty: Ty = get_ty(c, c.vars[lp].cur_ty_id);
+                lhs_ty.len_fact_kind = LenFactKind::Is;
+                lhs_ty.len_fact_id = c.vars[lp].slot;
+                save ltid = intern_ty(c, lhs_ty);
+                apply_single_fact(c, Fact { var_id: rp, op: cmp_flip(req.op), other_ty_id: ltid });
+            }
+        } else if req.lhs_is_len == 1 && req.rhs_is_len == 1 && lp < c.var_len && rp < c.var_len {
+            save lslot: long = c.vars[lp].len_slot;
+            save rslot: long = c.vars[rp].len_slot;
+            if req.op == 48 || req.op == 47 { // len(lhs) >= len(rhs)
+                push_len_le(c, rslot, lslot);
+            } else if req.op == 46 || req.op == 45 { // len(lhs) <= len(rhs)
+                push_len_le(c, lslot, rslot);
+            } else if req.op == 43 { // len(lhs) == len(rhs)
+                push_len_le(c, lslot, rslot);
+                push_len_le(c, rslot, lslot);
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn compile_user_call(c: mut Compiler, fid: long) -> Ty {
+    if fid >= 512 { fail_at(c, "unknown function"); exit 1; }
+    save pstart: long = c.fns[fid].param_start;
+    if pstart > 4096 { fail("bad param_start"); exit 1; }
+    save pcnt: long = c.fns[fid].param_count;
+    save rty: Ty = get_ty(c, c.fns[fid].ret_ty_id);
+
+    save mut arg_slots: [long; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                       0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    save mut arg_kind: [byte; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    save mut arg_val: [long; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    save arg_tys: mut [Ty; 32..33] = alloc(Ty, 32);
+    save arg_is_ref: mut [byte; 32..33] = alloc(byte, 32);
+    save arg_is_excl: mut [byte; 32..33] = alloc(byte, 32);
+    save arg_root: mut [long; 32..33] = alloc(long, 32);
+    save arg_foff: mut [long; 32..33] = alloc(long, 32);
+    save arg_hrng: mut [byte; 32..33] = alloc(byte, 32);
+    save arg_slo: mut [long; 32..33] = alloc(long, 32);
+    save arg_shi: mut [long; 32..33] = alloc(long, 32);
+    save mut raw_cnt: long in 0..33 = 0;
+    save mut pi: long in 0..33 = 0;
+    while peek_kind(c) != 31 && peek_kind(c) != 0 {
+        if pi >= pcnt { fail_at(c, "too many arguments"); exit 1; }
+        save p_idx: long = pstart + pi;
+        if p_idx >= 4096 { fail("param overflow"); exit 1; }
+        save pty: Ty = get_ty(c, c.params[p_idx].ty_id);
+        save p_is_ref: bool = (pty.kind == TyKind::Slice || pty.kind == TyKind::Array || pty.kind == TyKind::Struct);
+        save p_is_excl: bool = p_is_ref && pty.mutable == 1 && pty.is_alias == 0;
+        save nx1: byte = peek_kind_at(c, 1);
+        save is_last_tok: bool = (nx1 == 37 || nx1 == 31);
+
+        // Fast path 1: standalone integer literal (no stack spill!)
+        if pty.kind == TyKind::Int && peek_kind(c) == 2 && is_last_tok && raw_cnt < 32 {
+            save tok: Tok = peek_tok(c);
+            save _e: bool = eat(c, 2);
+            save aty: Ty = int_lit_ty(tok.val);
+            check_assignable(c, aty, pty);
+            if pi < 32 { arg_tys[pi] = aty; arg_root[pi] = 999999; arg_foff[pi] = 999999; }
+            arg_kind[raw_cnt] = 1;
+            arg_val[raw_cnt] = tok.val;
+            raw_cnt = raw_cnt + 1;
+            if pi < 32 { pi = pi + 1; }
+            if !eat(c, 37) { break; }
+            continue;
+        }
+        // Fast path 2: standalone non-slice variable in callee-saved reg or immutable stack slot
+        if pty.kind != TyKind::Slice && peek_kind(c) == 1 && is_last_tok && raw_cnt < 32 {
+            save vtok: Tok = peek_tok(c);
+            save vi: long = find_var(c, vtok.start, vtok.len);
+            if vi < 512 && c.vars[vi].freed == 0 {
+                save mut aty: Ty = get_ty(c, c.vars[vi].cur_ty_id);
+                if aty.kind != TyKind::Slice && aty.kind != TyKind::Array {
+                    save vreg: byte in 0..16 = c.vars[vi].reg;
+                    if vreg != 0 || c.vars[vi].mutable == 0 {
+                        save _e: bool = eat(c, 1);
+                        if aty.kind == TyKind::Int && c.vars[vi].mutable == 0 && aty.len_fact_kind == LenFactKind::None {
+                            aty.len_fact_kind = LenFactKind::Is;
+                            aty.len_fact_id = c.vars[vi].slot;
+                        }
+                        check_assignable(c, aty, pty);
+                        if pi < 32 {
+                            arg_tys[pi] = aty;
+                            if p_is_ref { arg_is_ref[pi] = 1; }
+                            if p_is_excl { arg_is_excl[pi] = 1; }
+                            arg_root[pi] = c.vars[vi].root_id;
+                            arg_foff[pi] = 999999;
+                        }
+                        if vreg != 0 {
+                            arg_kind[raw_cnt] = 2;
+                            arg_val[raw_cnt] = vreg as long;
+                        } else {
+                            arg_kind[raw_cnt] = 0;
+                            arg_slots[raw_cnt] = c.vars[vi].slot;
+                        }
+                        raw_cnt = raw_cnt + 1;
+                        if pi < 32 { pi = pi + 1; }
+                        if !eat(c, 37) { break; }
+                        continue;
+                    }
+                }
+            }
+        }
+
+        save outer_ieee: byte = c.ieee_ctx;
+        if pty.is_ieee != 0 { c.ieee_ctx = pty.is_ieee; }
+        c.in_cond_var = 999999;
+        c.expr_root_id = 999999;
+        c.expr_field_off = 999999;
+        c.expr_has_range = 0;
+        save aty: Ty = compile_expr(c);
+        save arg_vi: long = c.in_cond_var;
+        save a_root: long = c.expr_root_id;
+        save a_foff: long = c.expr_field_off;
+        save a_hrng: byte = c.expr_has_range;
+        save a_slo: long = c.expr_sub_lo;
+        save a_shi: long = c.expr_sub_hi;
+        c.ieee_ctx = outer_ieee;
+        check_assignable(c, aty, pty);
+        coerce_float_lit(c, aty, pty);
+        if pty.is_owned == 1 && arg_vi < 512 {
+            // Transfer ownership: caller can no longer use or free this variable!
+            save ld = c.loop_depth;
+            if ld > 0 {
+                save ldi: long in 0..64 = ld - 1;
+                if arg_vi < c.loops[ldi].var_start {
+                    fail_at(c, "cannot move outer owned variable inside a loop");
+                }
+            }
+            c.vars[arg_vi].freed = 1;
+        }
+        if pi < 32 {
+            arg_tys[pi] = aty;
+            if p_is_ref { arg_is_ref[pi] = 1; }
+            if p_is_excl { arg_is_excl[pi] = 1; }
+            arg_root[pi] = a_root;
+            arg_foff[pi] = a_foff;
+            arg_hrng[pi] = a_hrng;
+            arg_slo[pi] = a_slo;
+            arg_shi[pi] = a_shi;
+        }
+        if pty.kind == TyKind::Slice {
+            if raw_cnt <= 30 {
+                save s1: long = alloc_slot(c);
+                save s2: long = alloc_slot(c);
+                emit_store_slot(c, s1, 0);
+                emit_store_slot(c, s2, 2);
+                arg_kind[raw_cnt] = 0;
+                arg_slots[raw_cnt] = s1;
+                arg_kind[raw_cnt + 1] = 0;
+                arg_slots[raw_cnt + 1] = s2;
+                raw_cnt = raw_cnt + 2;
+            }
+        } else {
+            if raw_cnt < 32 {
+                save s1: long = alloc_slot(c);
+                emit_store_slot(c, s1, 0);
+                arg_kind[raw_cnt] = 0;
+                arg_slots[raw_cnt] = s1;
+                raw_cnt = raw_cnt + 1;
+            }
+        }
+        if pi < 32 { pi = pi + 1; }
+        if !eat(c, 37) { break; }
+    }
+    expect(c, 31, "expected `)` in call");
+    if pi != pcnt { fail_at(c, "wrong argument count"); }
+    check_fn_requires(c, fid, arg_tys);
+
+    // Exclusive `mut` (noalias by default) call-site verification
+    save mut ai: long in 0..33 = 0;
+    while ai < pi && ai < 32 {
+        if arg_is_ref[ai] == 1 {
+            save a_excl_i: byte = arg_is_excl[ai];
+            save a_root_i: long = arg_root[ai];
+            save a_foff_i: long = arg_foff[ai];
+            save a_hrng_i: byte = arg_hrng[ai];
+            save a_slo_i: long = arg_slo[ai];
+            save a_shi_i: long = arg_shi[ai];
+            save mut aj: long in 0..33 = ai + 1;
+            while aj < pi && aj < 32 {
+                if arg_is_ref[aj] == 1 && (a_excl_i == 1 || arg_is_excl[aj] == 1) {
+                    if a_root_i < 999999 && a_root_i == arg_root[aj] {
+                        save distinct_fields: bool = (a_foff_i != 999999 && arg_foff[aj] != 999999 && a_foff_i != arg_foff[aj]);
+                        save disjoint_slices: bool = (a_hrng_i == 1 && arg_hrng[aj] == 1
+                            && (a_shi_i <= arg_slo[aj] || arg_shi[aj] <= a_slo_i));
+                        if disjoint_slices {
+                            note(c, "noalias proven: disjoint sub-slices");
+                        } else if !distinct_fields {
+                            fail_at(c, "cannot alias exclusive mut argument; use `alias mut` if overlap is intended");
+                        }
+                    }
+                }
+                aj = aj + 1;
+            }
+        }
+        if ai < 32 { ai = ai + 1; }
+    }
+
+    save mut sret_off: long = 0;
+    if is_byref_ty(rty) {
+        sret_off = alloc_stack_mem(c, rty.elem_size);
+        if raw_cnt < 32 {
+            save ss: long = alloc_slot(c);
+            emit_lea_rax_rbp(c, sret_off);
+            emit_store_slot(c, ss, 0);
+            arg_kind[raw_cnt] = 0;
+            arg_slots[raw_cnt] = ss;
+            raw_cnt = raw_cnt + 1;
+        }
+    }
+
+    save mut extra: long in 0..33 = 0;
+    if raw_cnt > 6 { extra = raw_cnt - 6; }
+    save mut pad: long in 0..9 = 0;
+    if (extra & 1) == 1 {
+        pad = 8;
+        emit8(c, 0x48); emit8(c, 0x83); emit8(c, 0xEC); emit8(c, 0x08);
+    }
+    save mut k: long in 0..33 = raw_cnt;
+    while k > 6 {
+        k = k - 1;
+        if k < 32 {
+            if arg_kind[k] == 1 {
+                emit_mov_r64_imm(c, 0, arg_val[k]);
+            } else if arg_kind[k] == 2 {
+                save r: byte in 0..16 = (arg_val[k] & 15) as byte;
+                emit_mov_r64_r64(c, 0, r);
+            } else {
+                emit_load_slot(c, 0, arg_slots[k]);
+            }
+            emit_push_rax(c);
+        }
+    }
+    save reg_map: [byte in 0..16; 6] = [7, 6, 2, 1, 8, 9];
+    save mut ri: long in 0..7 = 0;
+    while ri < raw_cnt && ri < 6 {
+        if arg_kind[ri] == 1 {
+            emit_mov_r64_imm(c, reg_map[ri], arg_val[ri]);
+        } else if arg_kind[ri] == 2 {
+            save r: byte in 0..16 = (arg_val[ri] & 15) as byte;
+            emit_mov_r64_r64(c, reg_map[ri], r);
+        } else {
+            emit_load_slot(c, reg_map[ri], arg_slots[ri]);
+        }
+        ri = ri + 1;
+    }
+
+    emit_call_fn(c, fid);
+    if extra > 0 {
+        emit_add_rsp_imm32(c, extra * 8 + pad);
+    }
+    if is_byref_ty(rty) {
+        emit_lea_rax_rbp(c, sret_off);
+    }
+    ret rty;
+}
+

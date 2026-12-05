@@ -1,0 +1,1184 @@
+// ===================== Tier 2: Low-Level IR (LIR) & Linear-Scan RegAlloc =====================
+// Lowers optimized HIR into flat 3-address LIR, computes live intervals,
+// allocates across 11 GPRs (7 caller-saved + 4 callee-saved, lazily saved),
+// and emits compact x86-64 (frameless leaf functions when stack isn't needed!).
+
+enum LOp {
+    Nop,
+    MovImm,
+    Mov,
+    Alu,
+    AluImm,
+    Neg,
+    NotBool,
+    BitNot,
+    Cmp,
+    CmpImm,
+    LoadMem,
+    StoreMem,
+    LoadIdx,
+    IdxAddr,
+    StoreIdx,
+    Label,
+    Jmp,
+    JmpIfZero,
+    JmpCmp,
+    JmpCmpImm,
+    Call,
+    Ret,
+}
+
+struct LInst {
+    op: LOp,
+    op_code: byte,
+    signed: byte,
+    nonneg: byte,
+    dst: long in 0..256,
+    a: long in 0..256,
+    b: long in 0..256,
+    extra: long, // label_id, fid, or arg_start
+    arg_cnt: long in 0..7,
+    imm: signed long,
+}
+
+struct LirCtx {
+    insts: mut [LInst; 2048..2049],
+    inst_len: long in 0..2049,
+    args: mut [long; 512..513],
+    arg_len: long in 0..513,
+    vreg_cnt: long in 0..257,
+    label_cnt: long in 0..257,
+    var_vreg: mut [long; 64..65],
+    var_len_vreg: mut [long; 64..65],
+    loop_cont: mut [long; 16..17],
+    loop_exit: mut [long; 16..17],
+    loop_depth: long in 0..17,
+    aborted: byte,
+}
+
+fn new_lir_ctx() -> LirCtx {
+    ret LirCtx {
+        insts: alloc(LInst, 2048),
+        inst_len: 0,
+        args: alloc(long, 512),
+        arg_len: 0,
+        vreg_cnt: 1, // vreg 0 = unused
+        label_cnt: 1,
+        var_vreg: alloc(long, 64),
+        var_len_vreg: alloc(long, 64),
+        loop_cont: alloc(long, 16),
+        loop_exit: alloc(long, 16),
+        loop_depth: 0,
+        aborted: 0,
+    };
+}
+
+fn lir_new_vreg(l: mut LirCtx) -> long in 0..256 {
+    save v = l.vreg_cnt;
+    if v < 256 {
+        l.vreg_cnt = v + 1;
+        ret v;
+    }
+    l.aborted = 1;
+    ret 0;
+}
+
+fn lir_new_label(l: mut LirCtx) -> long in 0..256 {
+    save lb = l.label_cnt;
+    if lb < 256 {
+        l.label_cnt = lb + 1;
+        ret lb;
+    }
+    l.aborted = 1;
+    ret 0;
+}
+
+fn lir_emit(l: mut LirCtx, op: LOp, op_code: byte, signed: byte, nonneg: byte, dst: long in 0..256, a: long in 0..256, b: long in 0..256, extra: long, ac: long in 0..7, imm: signed long) {
+    save p = l.inst_len;
+    if p < 2048 {
+        l.insts[p] = LInst { op: op, op_code: op_code, signed: signed, nonneg: nonneg, dst: dst, a: a, b: b, extra: extra, arg_cnt: ac, imm: imm };
+        l.inst_len = p + 1;
+    } else {
+        l.aborted = 1;
+    }
+}
+
+fn lir_lower_expr(c: Compiler, h: HirCtx, l: mut LirCtx, nid: long in 0..16384) -> long in 0..256 {
+    if nid == 0 || l.aborted == 1 { ret 0; }
+    save nd: HNode = h.nodes[nid];
+    save nda: long = nd.a;
+    save ndb: long = nd.b;
+    save ndc: long = nd.c;
+    save nt: Ty = get_ty(c, nd.ty_id);
+    match nd.op {
+        HOp::ConstInt => {
+            save d = lir_new_vreg(l);
+            lir_emit(l, LOp::MovImm, 0, nt.signed, 0, d, 0, 0, 0, 0, nd.imm);
+            ret d;
+        }
+        HOp::VarRead => {
+            if nda < 64 {
+                save vv: long = l.var_vreg[nda];
+                if vv > 0 && vv < 256 { ret vv; }
+            }
+            l.aborted = 1;
+            ret 0;
+        }
+        HOp::Unary => {
+            save mut s: long in 0..256 = 0;
+            if nda < 16384 { s = lir_lower_expr(c, h, l, nda); }
+            save d = lir_new_vreg(l);
+            if nd.op_code == 50 { lir_emit(l, LOp::Neg, 0, 1, 0, d, s, 0, 0, 0, 0); }
+            else if nd.op_code == 57 {
+                save mut bw: byte = 64;
+                if ndb <= 64 { bw = ndb as byte; }
+                lir_emit(l, LOp::BitNot, bw, 0, 0, d, s, 0, 0, 0, 0);
+            }
+            else { lir_emit(l, LOp::NotBool, 0, 0, 0, d, s, 0, 0, 0, 0); }
+            ret d;
+        }
+        HOp::LogicAnd => {
+            save d = lir_new_vreg(l);
+            save l_done = lir_new_label(l);
+            lir_emit(l, LOp::MovImm, 0, 0, 0, d, 0, 0, 0, 0, 0);
+            save mut la: long in 0..256 = 0;
+            if nda < 16384 { la = lir_lower_expr(c, h, l, nda); }
+            lir_emit(l, LOp::JmpIfZero, 0, 0, 0, 0, la, 0, l_done, 0, 0);
+            save mut rb: long in 0..256 = 0;
+            if ndb < 16384 { rb = lir_lower_expr(c, h, l, ndb); }
+            lir_emit(l, LOp::Mov, 0, 0, 0, d, rb, 0, 0, 0, 0);
+            lir_emit(l, LOp::Label, 0, 0, 0, 0, 0, 0, l_done, 0, 0);
+            ret d;
+        }
+        HOp::LogicOr => {
+            save d = lir_new_vreg(l);
+            save l_done = lir_new_label(l);
+            lir_emit(l, LOp::MovImm, 0, 0, 0, d, 0, 0, 0, 0, 1);
+            save mut la: long in 0..256 = 0;
+            if nda < 16384 { la = lir_lower_expr(c, h, l, nda); }
+            lir_emit(l, LOp::JmpCmpImm, 44, 0, 0, 0, la, 0, l_done, 0, 0); // != 0 -> short-circuit true
+            save mut rb: long in 0..256 = 0;
+            if ndb < 16384 { rb = lir_lower_expr(c, h, l, ndb); }
+            lir_emit(l, LOp::Mov, 0, 0, 0, d, rb, 0, 0, 0, 0);
+            lir_emit(l, LOp::Label, 0, 0, 0, 0, 0, 0, l_done, 0, 0);
+            ret d;
+        }
+        HOp::BinOp => {
+            save mut la: long in 0..256 = 0;
+            if nda < 16384 { la = lir_lower_expr(c, h, l, nda); }
+            save mut l_nonneg: byte = 0;
+            if nda < 16384 && get_ty(c, h.nodes[nda].ty_id).lo >= 0 { l_nonneg = 1; }
+            if ndb < 16384 && h.nodes[ndb].op == HOp::ConstInt && fits_i32(h.nodes[ndb].imm) {
+                save d = lir_new_vreg(l);
+                lir_emit(l, LOp::AluImm, nd.op_code, nt.signed, l_nonneg, d, la, 0, 0, 0, h.nodes[ndb].imm);
+                ret d;
+            }
+            save mut rb: long in 0..256 = 0;
+            if ndb < 16384 { rb = lir_lower_expr(c, h, l, ndb); }
+            save d = lir_new_vreg(l);
+            lir_emit(l, LOp::Alu, nd.op_code, nt.signed, l_nonneg, d, la, rb, 0, 0, 0);
+            ret d;
+        }
+        HOp::Cmp => {
+            save mut la: long in 0..256 = 0;
+            if nda < 16384 { la = lir_lower_expr(c, h, l, nda); }
+            save mut sgn: byte = 0;
+            if nda < 16384 { sgn = get_ty(c, h.nodes[nda].ty_id).signed; }
+            if ndb < 16384 && h.nodes[ndb].op == HOp::ConstInt && fits_i32(h.nodes[ndb].imm) {
+                save d = lir_new_vreg(l);
+                lir_emit(l, LOp::CmpImm, nd.op_code, sgn, 0, d, la, 0, 0, 0, h.nodes[ndb].imm);
+                ret d;
+            }
+            save mut rb: long in 0..256 = 0;
+            if ndb < 16384 { rb = lir_lower_expr(c, h, l, ndb); }
+            save d = lir_new_vreg(l);
+            lir_emit(l, LOp::Cmp, nd.op_code, sgn, 0, d, la, rb, 0, 0, 0);
+            ret d;
+        }
+        HOp::Field => {
+            save mut base: long in 0..256 = 0;
+            if nda < 16384 { base = lir_lower_expr(c, h, l, nda); }
+            save mut foff_s: signed long = 0;
+            if ndc < 65536 { foff_s = ndc as signed long; }
+            if nt.kind == TyKind::Struct {
+                if ndc == 0 { ret base; }
+                save d = lir_new_vreg(l);
+                lir_emit(l, LOp::AluImm, 49, 0, 1, d, base, 0, 0, 0, foff_s);
+                ret d;
+            }
+            save d = lir_new_vreg(l);
+            lir_emit(l, LOp::LoadMem, 0, 0, 0, d, base, 0, 0, 0, foff_s);
+            ret d;
+        }
+        HOp::Len => {
+            if nda < 64 {
+                save lv: long = l.var_len_vreg[nda];
+                if lv > 0 && lv < 256 { ret lv; }
+            }
+            l.aborted = 1;
+            ret 0;
+        }
+        HOp::IndexLoad => {
+            save mut base: long in 0..256 = 0;
+            save mut idx: long in 0..256 = 0;
+            if nda < 16384 { base = lir_lower_expr(c, h, l, nda); }
+            if ndb < 16384 { idx = lir_lower_expr(c, h, l, ndb); }
+            save d = lir_new_vreg(l);
+            if nd.op_code == 0 {
+                // Address of struct element: base + idx * ndc
+                save mut esz_s: signed long = 0;
+                if ndc < 65536 { esz_s = ndc as signed long; }
+                lir_emit(l, LOp::IdxAddr, 0, 0, 0, d, base, idx, 0, 0, esz_s);
+            } else {
+                save mut sgn: byte = 0;
+                if ndc == 1 { sgn = 1; }
+                lir_emit(l, LOp::LoadIdx, nd.op_code, sgn, 0, d, base, idx, 0, 0, 0);
+            }
+            ret d;
+        }
+        HOp::Call => {
+            save ls: long = ndb;
+            save ac: long = ndc;
+            if ac > 6 || ls >= 16384 { l.aborted = 1; ret 0; }
+            save mut a_vregs: [long; 6] = [0, 0, 0, 0, 0, 0];
+            save mut raw_ac: long in 0..7 = 0;
+            for ai in 0..ac {
+                if ai < 6 {
+                    save li: long = ls + ai;
+                    if li < 16384 {
+                        save an: long = h.lists[li];
+                        if an < 16384 {
+                            save aty: Ty = get_ty(c, h.nodes[an].ty_id);
+                            if aty.kind == TyKind::Slice {
+                                save avi: long = h.nodes[an].a;
+                                if h.nodes[an].op == HOp::VarRead && avi < 64 && raw_ac <= 4 {
+                                    a_vregs[raw_ac] = l.var_vreg[avi];
+                                    a_vregs[raw_ac + 1] = l.var_len_vreg[avi];
+                                    raw_ac = raw_ac + 2;
+                                } else {
+                                    l.aborted = 1; ret 0;
+                                }
+                            } else if raw_ac < 6 {
+                                a_vregs[raw_ac] = lir_lower_expr(c, h, l, an);
+                                raw_ac = raw_ac + 1;
+                            } else {
+                                l.aborted = 1; ret 0;
+                            }
+                        }
+                    }
+                }
+            }
+            save astart = l.arg_len;
+            for ai2 in 0..raw_ac {
+                if ai2 < 6 {
+                    save ap = l.arg_len;
+                    if ap < 512 { l.args[ap] = a_vregs[ai2]; l.arg_len = ap + 1; }
+                    else { l.aborted = 1; }
+                }
+            }
+            save d = lir_new_vreg(l);
+            lir_emit(l, LOp::Call, 0, 0, 0, d, 0, 0, nda, raw_ac, astart as signed long);
+            ret d;
+        }
+        _ => {
+            l.aborted = 1;
+            ret 0;
+        }
+    }
+}
+
+fn lir_lower_stmt(c: Compiler, h: HirCtx, l: mut LirCtx, nid: long in 0..16384) {
+    if nid == 0 || l.aborted == 1 { ret; }
+    save nd: HNode = h.nodes[nid];
+    save nda: long = nd.a;
+    save ndb: long = nd.b;
+    save ndc: long = nd.c;
+    save ndd: long = nd.d;
+    match nd.op {
+        HOp::Nop => { ret; }
+        HOp::Seq => {
+            save ls: long = ndb;
+            save sc: long = ndc;
+            if ls < 16384 {
+                for i in 0..sc {
+                    if i < 256 {
+                        save li: long = ls + i;
+                        if li < 16384 {
+                            save sn: long = h.lists[li];
+                            if sn < 16384 { lir_lower_stmt(c, h, l, sn); }
+                        }
+                    }
+                }
+            }
+        }
+        HOp::Save => {
+            save mut v: long in 0..256 = 0;
+            if ndb < 16384 { v = lir_lower_expr(c, h, l, ndb); }
+            if nda < 64 {
+                save dst = lir_new_vreg(l);
+                lir_emit(l, LOp::Mov, 0, 0, 0, dst, v, 0, 0, 0, 0);
+                l.var_vreg[nda] = dst;
+            }
+        }
+        HOp::Assign => {
+            save mut v: long in 0..256 = 0;
+            if ndb < 16384 { v = lir_lower_expr(c, h, l, ndb); }
+            if nda < 64 {
+                save dst: long = l.var_vreg[nda];
+                if dst > 0 && dst < 256 {
+                    lir_emit(l, LOp::Mov, 0, 0, 0, dst, v, 0, 0, 0, 0);
+                } else {
+                    l.aborted = 1;
+                }
+            }
+        }
+        HOp::Ret => {
+            save mut rv: long in 0..256 = 0;
+            if nda > 0 && nda < 16384 { rv = lir_lower_expr(c, h, l, nda); }
+            lir_emit(l, LOp::Ret, 0, 0, 0, 0, rv, 0, 0, 0, 0);
+        }
+        HOp::If => {
+            save l_else = lir_new_label(l);
+            save l_end = lir_new_label(l);
+            // Fused branch if condition is Cmp!
+            if nda < 16384 && h.nodes[nda].op == HOp::Cmp {
+                save cn: HNode = h.nodes[nda];
+                save cna: long = cn.a;
+                save cnb: long = cn.b;
+                save mut la: long in 0..256 = 0;
+                if cna < 16384 { la = lir_lower_expr(c, h, l, cna); }
+                save mut sgn: byte = 0;
+                if cna < 16384 { sgn = get_ty(c, h.nodes[cna].ty_id).signed; }
+                save inv_op: byte = cmp_negate(cn.op_code);
+                if cnb < 16384 && h.nodes[cnb].op == HOp::ConstInt && fits_i32(h.nodes[cnb].imm) {
+                    lir_emit(l, LOp::JmpCmpImm, inv_op, sgn, 0, 0, la, 0, l_else, 0, h.nodes[cnb].imm);
+                } else {
+                    save mut rb: long in 0..256 = 0;
+                    if cnb < 16384 { rb = lir_lower_expr(c, h, l, cnb); }
+                    lir_emit(l, LOp::JmpCmp, inv_op, sgn, 0, 0, la, rb, l_else, 0, 0);
+                }
+            } else {
+                save mut cv: long in 0..256 = 0;
+                if nda < 16384 { cv = lir_lower_expr(c, h, l, nda); }
+                lir_emit(l, LOp::JmpIfZero, 0, 0, 0, 0, cv, 0, l_else, 0, 0);
+            }
+            if ndb < 16384 { lir_lower_stmt(c, h, l, ndb); }
+            if ndc > 0 && ndc < 16384 {
+                lir_emit(l, LOp::Jmp, 0, 0, 0, 0, 0, 0, l_end, 0, 0);
+                lir_emit(l, LOp::Label, 0, 0, 0, 0, 0, 0, l_else, 0, 0);
+                lir_lower_stmt(c, h, l, ndc);
+                lir_emit(l, LOp::Label, 0, 0, 0, 0, 0, 0, l_end, 0, 0);
+            } else {
+                lir_emit(l, LOp::Label, 0, 0, 0, 0, 0, 0, l_else, 0, 0);
+            }
+        }
+        HOp::FieldStore => {
+            save mut v: long in 0..256 = 0;
+            if ndb < 16384 { v = lir_lower_expr(c, h, l, ndb); }
+            if nda < 64 {
+                save base: long = l.var_vreg[nda];
+                if base > 0 && base < 256 && ndc < 65536 {
+                    lir_emit(l, LOp::StoreMem, 0, 0, 0, 0, base, v, 0, 0, ndc as signed long);
+                } else {
+                    l.aborted = 1;
+                }
+            }
+        }
+        HOp::IndexStore => {
+            save mut base: long in 0..256 = 0;
+            save mut idx: long in 0..256 = 0;
+            save mut val: long in 0..256 = 0;
+            if nda < 16384 { base = lir_lower_expr(c, h, l, nda); }
+            if ndb < 16384 { idx = lir_lower_expr(c, h, l, ndb); }
+            if ndc < 16384 { val = lir_lower_expr(c, h, l, ndc); }
+            lir_emit(l, LOp::StoreIdx, nd.op_code, 0, 0, 0, base, idx, val, 0, 0);
+        }
+        HOp::ExprStmt => {
+            if nda < 16384 { save _v: long in 0..256 = lir_lower_expr(c, h, l, nda); }
+        }
+        HOp::While => {
+            save l_head = lir_new_label(l);
+            save l_exit = lir_new_label(l);
+            save ld = l.loop_depth;
+            if ld < 16 {
+                l.loop_cont[ld] = l_head;
+                l.loop_exit[ld] = l_exit;
+                l.loop_depth = ld + 1;
+            } else {
+                l.aborted = 1; ret;
+            }
+            lir_emit(l, LOp::Label, 0, 0, 0, 0, 0, 0, l_head, 0, 0);
+            if nda < 16384 && h.nodes[nda].op == HOp::Cmp {
+                save cn: HNode = h.nodes[nda];
+                save cna: long = cn.a;
+                save cnb: long = cn.b;
+                save mut la: long in 0..256 = 0;
+                if cna < 16384 { la = lir_lower_expr(c, h, l, cna); }
+                save mut sgn: byte = 0;
+                if cna < 16384 { sgn = get_ty(c, h.nodes[cna].ty_id).signed; }
+                save inv_op: byte = cmp_negate(cn.op_code);
+                if cnb < 16384 && h.nodes[cnb].op == HOp::ConstInt && fits_i32(h.nodes[cnb].imm) {
+                    lir_emit(l, LOp::JmpCmpImm, inv_op, sgn, 0, 0, la, 0, l_exit, 0, h.nodes[cnb].imm);
+                } else {
+                    save mut rb: long in 0..256 = 0;
+                    if cnb < 16384 { rb = lir_lower_expr(c, h, l, cnb); }
+                    lir_emit(l, LOp::JmpCmp, inv_op, sgn, 0, 0, la, rb, l_exit, 0, 0);
+                }
+            } else {
+                save mut cv: long in 0..256 = 0;
+                if nda < 16384 { cv = lir_lower_expr(c, h, l, nda); }
+                lir_emit(l, LOp::JmpIfZero, 0, 0, 0, 0, cv, 0, l_exit, 0, 0);
+            }
+            if ndb < 16384 { lir_lower_stmt(c, h, l, ndb); }
+            lir_emit(l, LOp::Jmp, 0, 0, 0, 0, 0, 0, l_head, 0, 0);
+            lir_emit(l, LOp::Label, 0, 0, 0, 0, 0, 0, l_exit, 0, 0);
+            l.loop_depth = ld;
+        }
+        HOp::Break => {
+            save ld = l.loop_depth;
+            if ld > 0 {
+                save idx: long in 0..16 = ld - 1;
+                lir_emit(l, LOp::Jmp, 0, 0, 0, 0, 0, 0, l.loop_exit[idx], 0, 0);
+            } else {
+                l.aborted = 1;
+            }
+        }
+        HOp::Continue => {
+            save ld = l.loop_depth;
+            if ld > 0 {
+                save idx: long in 0..16 = ld - 1;
+                lir_emit(l, LOp::Jmp, 0, 0, 0, 0, 0, 0, l.loop_cont[idx], 0, 0);
+            } else {
+                l.aborted = 1;
+            }
+        }
+        HOp::For => {
+            save iv = lir_new_vreg(l);
+            save mut lov: long in 0..256 = 0;
+            if ndb < 16384 { lov = lir_lower_expr(c, h, l, ndb); }
+            lir_emit(l, LOp::Mov, 0, 0, 0, iv, lov, 0, 0, 0, 0);
+            if nda < 64 { l.var_vreg[nda] = iv; }
+
+            save mut hi_is_c: byte = 0;
+            save mut hi_c: signed long = 0;
+            save mut hiv: long in 0..256 = 0;
+            if ndc < 16384 && h.nodes[ndc].op == HOp::ConstInt && fits_i32(h.nodes[ndc].imm) {
+                hi_is_c = 1;
+                hi_c = h.nodes[ndc].imm;
+            } else if ndc < 16384 {
+                hiv = lir_lower_expr(c, h, l, ndc);
+            }
+            save l_head = lir_new_label(l);
+            save l_step = lir_new_label(l);
+            save l_exit = lir_new_label(l);
+            save ld = l.loop_depth;
+            if ld < 16 {
+                l.loop_cont[ld] = l_step;
+                l.loop_exit[ld] = l_exit;
+                l.loop_depth = ld + 1;
+            } else {
+                l.aborted = 1; ret;
+            }
+            lir_emit(l, LOp::Label, 0, 0, 0, 0, 0, 0, l_head, 0, 0);
+            if hi_is_c == 1 {
+                lir_emit(l, LOp::JmpCmpImm, 48, 0, 0, 0, iv, 0, l_exit, 0, hi_c);
+            } else {
+                lir_emit(l, LOp::JmpCmp, 48, 0, 0, 0, iv, hiv, l_exit, 0, 0);
+            }
+            if ndd < 16384 { lir_lower_stmt(c, h, l, ndd); }
+            lir_emit(l, LOp::Label, 0, 0, 0, 0, 0, 0, l_step, 0, 0);
+            lir_emit(l, LOp::AluImm, 49, 0, 1, iv, iv, 0, 0, 0, nd.imm);
+            lir_emit(l, LOp::Jmp, 0, 0, 0, 0, 0, 0, l_head, 0, 0);
+            lir_emit(l, LOp::Label, 0, 0, 0, 0, 0, 0, l_exit, 0, 0);
+            l.loop_depth = ld;
+        }
+        _ => { l.aborted = 1; }
+    }
+}
+
+// ===================== Linear-Scan RegAlloc & x86-64 Emission =====================
+
+fn lir_cmp_cc(op: byte, signed: byte) -> byte in 0..16 {
+    if op == 43 { ret 4; }
+    if op == 44 { ret 5; }
+    if op == 45 { if signed == 1 { ret 12; } ret 2; }
+    if op == 46 { if signed == 1 { ret 14; } ret 6; }
+    if op == 47 { if signed == 1 { ret 15; } ret 7; }
+    if signed == 1 { ret 13; }
+    ret 3;
+}
+
+// Helper: load vreg `v` into physical register `dst_r` (either from phys reg or stack slot)
+fn lir_load_vreg(c: mut Compiler, dst_r: byte in 0..16, v: long in 0..256, v_reg: [byte; 256..257], v_slot: [long; 256..257]) {
+    save pr: byte = v_reg[v];
+    if pr > 0 && pr < 16 {
+        emit_mov_r64_r64(c, dst_r, pr);
+    } else {
+        emit_load_slot(c, dst_r, v_slot[v]);
+    }
+}
+
+fn lir_store_vreg(c: mut Compiler, v: long in 0..256, src_r: byte in 0..16, v_reg: [byte; 256..257], v_slot: [long; 256..257]) {
+    save pr: byte = v_reg[v];
+    if pr > 0 && pr < 16 {
+        emit_mov_r64_r64(c, pr, src_r);
+    } else {
+        emit_store_slot(c, v_slot[v], src_r);
+    }
+}
+
+// ===================== LIR Optimizer (copy-prop, redundant loads, dead defs) =====================
+// Block-local analyses: every Label starts a new block (all facts dropped); conditional jumps keep
+// facts on the fallthrough path. Vregs are not SSA, so every definition kills the facts naming it.
+
+fn lir_kill_copies(copy_of: mut [long; 256..257], d: long in 0..256) {
+    copy_of[d] = 0;
+    for z in 1..256 {
+        if copy_of[z] == d { copy_of[z] = 0; }
+    }
+}
+
+// Rewrites each use of a copied vreg to the original; returns the number of operands rewritten.
+fn lir_copy_prop(l: mut LirCtx) -> long in 0..1048576 {
+    save copy_of: mut [long; 256..257] = alloc(long, 256);
+    save mut done: long in 0..1048576 = 0;
+    save n: long = l.inst_len;
+    for idx in 0..n {
+        if idx >= 2048 { break; }
+        save ins: LInst = l.insts[idx];
+        if ins.op == LOp::Label || ins.op == LOp::Jmp || ins.op == LOp::Ret {
+            for z in 0..256 { copy_of[z] = 0; }
+            continue;
+        }
+        if ins.a > 0 {
+            save y: long = copy_of[ins.a];
+            if y > 0 && y < 256 { l.insts[idx].a = y; if done < 1048575 { done = done + 1; } }
+        }
+        if ins.b > 0 {
+            save y: long = copy_of[ins.b];
+            if y > 0 && y < 256 { l.insts[idx].b = y; if done < 1048575 { done = done + 1; } }
+        }
+        if ins.op == LOp::StoreIdx {
+            save ev: long = ins.extra;
+            if ev > 0 && ev < 256 {
+                save y: long = copy_of[ev];
+                if y > 0 && y < 256 { l.insts[idx].extra = y; if done < 1048575 { done = done + 1; } }
+            }
+        }
+        if ins.op == LOp::Call {
+            save iimm: signed long = ins.imm;
+            if iimm >= 0 && iimm < 512 {
+                save astart: long in 0..512 = iimm as long;
+                for ai in 0..ins.arg_cnt {
+                    if ai < 6 {
+                        save li: long = astart + ai;
+                        if li < 512 {
+                            save av: long = l.args[li];
+                            if av > 0 && av < 256 {
+                                save y: long = copy_of[av];
+                                if y > 0 && y < 256 { l.args[li] = y; if done < 1048575 { done = done + 1; } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if ins.dst > 0 {
+            lir_kill_copies(copy_of, ins.dst);
+            if ins.op == LOp::Mov {
+                save src: long = l.insts[idx].a;
+                if src > 0 && src != ins.dst { copy_of[ins.dst] = src; }
+            }
+        }
+    }
+    ret done;
+}
+
+struct LoadCache {
+    kind: mut [byte; 16..17],  // 0 = empty, 1 = LoadMem entry, 2 = LoadIdx entry
+    base: mut [long; 16..17],
+    idx: mut [long; 16..17],
+    code: mut [byte; 16..17],
+    sg: mut [byte; 16..17],
+    off: mut [signed long; 16..17],
+    val: mut [long; 16..17],
+    next: long in 0..16,
+}
+
+fn lir_cache_clear(k: mut LoadCache) {
+    for e in 0..16 { k.kind[e] = 0; }
+}
+
+fn lir_cache_kill(k: mut LoadCache, d: long) {
+    for e in 0..16 {
+        if k.kind[e] != 0 && (k.base[e] == d || k.idx[e] == d || k.val[e] == d) { k.kind[e] = 0; }
+    }
+}
+
+fn lir_cache_add(k: mut LoadCache, kind: byte, base: long, idx: long, code: byte, sg: byte, off: signed long, val: long) {
+    save e: long in 0..16 = k.next;
+    k.kind[e] = kind; k.base[e] = base; k.idx[e] = idx; k.code[e] = code;
+    k.sg[e] = sg; k.off[e] = off; k.val[e] = val;
+    if e < 15 { k.next = e + 1; } else { k.next = 0; }
+}
+
+// Returns the vreg already holding the value (0 if none).
+fn lir_cache_find(k: LoadCache, kind: byte, base: long, idx: long, code: byte, sg: byte, off: signed long) -> long {
+    for e in 0..16 {
+        if k.kind[e] == kind && k.base[e] == base && k.idx[e] == idx && k.code[e] == code && k.sg[e] == sg && k.off[e] == off {
+            ret k.val[e];
+        }
+    }
+    ret 0;
+}
+
+// Redundant load elimination and store-to-load forwarding inside a block. Any store or call
+// drops every cached load (no alias analysis), so this is always sound.
+fn lir_redundant_loads(l: mut LirCtx) -> long in 0..1048576 {
+    save mut k: LoadCache = LoadCache {
+        kind: alloc(byte, 16), base: alloc(long, 16), idx: alloc(long, 16), code: alloc(byte, 16),
+        sg: alloc(byte, 16), off: alloc(signed long, 16), val: alloc(long, 16), next: 0,
+    };
+    save mut done: long in 0..1048576 = 0;
+    save n: long = l.inst_len;
+    for ii in 0..n {
+        if ii >= 2048 { break; }
+        save ins: LInst = l.insts[ii];
+        if ins.op == LOp::Label || ins.op == LOp::Jmp || ins.op == LOp::Ret {
+            lir_cache_clear(k);
+            continue;
+        }
+        if ins.op == LOp::LoadMem || ins.op == LOp::LoadIdx {
+            save mut kd: byte = 1;
+            save mut ix: long = 0;
+            if ins.op == LOp::LoadIdx { kd = 2; ix = ins.b; }
+            save hit: long = lir_cache_find(k, kd, ins.a, ix, ins.op_code, ins.signed, ins.imm);
+            lir_cache_kill(k, ins.dst);
+            if hit > 0 && hit < 256 && hit != ins.dst {
+                l.insts[ii].op = LOp::Mov;
+                l.insts[ii].a = hit;
+                l.insts[ii].b = 0;
+                l.insts[ii].imm = 0;
+                if done < 1048575 { done = done + 1; }
+            } else if ins.a != ins.dst && ix != ins.dst {
+                lir_cache_add(k, kd, ins.a, ix, ins.op_code, ins.signed, ins.imm, ins.dst);
+            }
+            continue;
+        }
+        if ins.op == LOp::StoreMem {
+            lir_cache_clear(k);
+            if ins.b > 0 { lir_cache_add(k, 1, ins.a, 0, 0, 0, ins.imm, ins.b); }
+            continue;
+        }
+        if ins.op == LOp::StoreIdx || ins.op == LOp::Call {
+            lir_cache_clear(k);
+        }
+        if ins.dst > 0 { lir_cache_kill(k, ins.dst); }
+    }
+    ret done;
+}
+
+fn lir_is_pure_def(op: LOp) -> bool {
+    ret op == LOp::Mov || op == LOp::MovImm || op == LOp::Alu || op == LOp::AluImm || op == LOp::Neg
+        || op == LOp::NotBool || op == LOp::BitNot || op == LOp::Cmp || op == LOp::CmpImm
+        || op == LOp::LoadMem || op == LOp::LoadIdx || op == LOp::IdxAddr;
+}
+
+fn lir_count_use(uses: mut [long; 256..257], v: long, delta: long) {
+    if v > 0 && v < 256 {
+        save u: long = uses[v];
+        if delta == 1 {
+            if u < 1000000 { uses[v] = u + 1; }
+        } else {
+            if u > 0 && u < 1000001 { uses[v] = u - 1; }
+        }
+    }
+}
+
+// Global (control-flow independent) dead definition removal: a pure instruction whose result
+// is never read anywhere is dropped, repeatedly, together with self-moves.
+fn lir_dead_defs(l: mut LirCtx) -> long in 0..1048576 {
+    save uses: mut [long; 256..257] = alloc(long, 256);
+    save n: long = l.inst_len;
+    for ii in 0..n {
+        if ii >= 2048 { break; }
+        save ins: LInst = l.insts[ii];
+        lir_count_use(uses, ins.a, 1);
+        lir_count_use(uses, ins.b, 1);
+        if ins.op == LOp::StoreIdx { lir_count_use(uses, ins.extra, 1); }
+        if ins.op == LOp::Call {
+            save iimm: signed long = ins.imm;
+            if iimm >= 0 && iimm < 512 {
+                save astart: long in 0..512 = iimm as long;
+                for ai in 0..ins.arg_cnt {
+                    if ai < 6 {
+                        save li: long = astart + ai;
+                        if li < 512 { lir_count_use(uses, l.args[li], 1); }
+                    }
+                }
+            }
+        }
+    }
+    save mut removed: long in 0..1048576 = 0;
+    save mut changed: byte = 1;
+    while changed == 1 {
+        changed = 0;
+        for ii in 0..n {
+            if ii >= 2048 { break; }
+            save ins: LInst = l.insts[ii];
+            if ins.op == LOp::Nop || !lir_is_pure_def(ins.op) || ins.dst == 0 { continue; }
+            save self_mov: bool = ins.op == LOp::Mov && ins.a == ins.dst;
+            if uses[ins.dst] == 0 || self_mov {
+                lir_count_use(uses, ins.a, 0);
+                lir_count_use(uses, ins.b, 0);
+                l.insts[ii].op = LOp::Nop;
+                l.insts[ii].dst = 0;
+                l.insts[ii].a = 0;
+                l.insts[ii].b = 0;
+                changed = 1;
+                if removed < 1048575 { removed = removed + 1; }
+            }
+        }
+    }
+    ret removed;
+}
+
+fn lir_optimize(c: Compiler, l: mut LirCtx) {
+    save c1 = lir_copy_prop(l);
+    save r1 = lir_redundant_loads(l);
+    save c2 = lir_copy_prop(l);
+    save d1 = lir_dead_defs(l);
+    if c.explain == 1 && (c1 + r1 + c2 + d1) > 0 {
+        print("explain: lir-opt: ");
+        print_long(r1);
+        print(" redundant loads, ");
+        print_long(c1 + c2);
+        print(" copies propagated, ");
+        print_long(d1);
+        print(" dead instructions removed\n");
+    }
+}
+
+// Try to compile function `fid` via HIR -> HIR-Opt -> LIR -> Linear-Scan -> x86-64!
+fn lir_compile_fn(c: mut Compiler, h: HirCtx, fid: long in 0..512) -> bool {
+    if h.fns[fid].valid == 0 { ret false; }
+    save mut l: LirCtx = new_lir_ctx();
+    save pcnt: long in 0..7 = h.fns[fid].param_count;
+    save pstart: long = c.fns[fid].param_start;
+    save mut raw_p_vreg: [long; 6] = [0, 0, 0, 0, 0, 0];
+    save mut raw_pcnt: long in 0..7 = 0;
+    // Allocate vregs for parameters (slices take 2 ABI regs: ptr + len)
+    for pi in 0..pcnt {
+        if pi < 6 {
+            save pv = lir_new_vreg(l);
+            l.var_vreg[pi] = pv;
+            if raw_pcnt < 6 { raw_p_vreg[raw_pcnt] = pv; raw_pcnt = raw_pcnt + 1; }
+            if pstart < 4090 {
+                save p_idx: long in 0..4096 = pstart + pi;
+                save pty: Ty = get_ty(c, c.params[p_idx].ty_id);
+                if pty.kind == TyKind::Slice {
+                    save lv = lir_new_vreg(l);
+                    l.var_len_vreg[pi] = lv;
+                    if raw_pcnt < 6 { raw_p_vreg[raw_pcnt] = lv; raw_pcnt = raw_pcnt + 1; }
+                }
+            }
+        }
+    }
+    lir_lower_stmt(c, h, l, h.fns[fid].root);
+    if l.aborted == 1 { ret false; }
+    lir_optimize(c, l);
+
+    // 1. Compute live intervals [live_s, live_e] & crosses_call for every vreg
+    save live_s: mut [long; 256..257] = alloc(long, 256);
+    save live_e: mut [long; 256..257] = alloc(long, 256);
+    save crosses: mut [byte; 256..257] = alloc(byte, 256);
+    for vi in 0..256 { live_s[vi] = 999999; live_e[vi] = 0; }
+    for pi2 in 0..raw_pcnt {
+        if pi2 < 6 {
+            save pv: long = raw_p_vreg[pi2];
+            if pv < 256 { live_s[pv] = 0; live_e[pv] = 0; }
+        }
+    }
+    save n_inst = l.inst_len;
+    for idx in 0..n_inst {
+        if idx < 2048 {
+            save ins: LInst = l.insts[idx];
+            save pos: long = idx + 1;
+            if ins.dst > 0 && ins.dst < 256 {
+                if pos < live_s[ins.dst] { live_s[ins.dst] = pos; }
+                if pos > live_e[ins.dst] { live_e[ins.dst] = pos; }
+            }
+            if ins.a > 0 && ins.a < 256 {
+                if pos < live_s[ins.a] { live_s[ins.a] = pos; }
+                if pos > live_e[ins.a] { live_e[ins.a] = pos; }
+            }
+            if ins.b > 0 && ins.b < 256 {
+                if pos < live_s[ins.b] { live_s[ins.b] = pos; }
+                if pos > live_e[ins.b] { live_e[ins.b] = pos; }
+            }
+            if ins.op == LOp::StoreIdx {
+                save ev: long = ins.extra;
+                if ev > 0 && ev < 256 {
+                    if pos < live_s[ev] { live_s[ev] = pos; }
+                    if pos > live_e[ev] { live_e[ev] = pos; }
+                }
+            }
+            if ins.op == LOp::Call {
+                save iimm: signed long = ins.imm;
+                if iimm >= 0 && iimm < 512 {
+                    save astart: long in 0..512 = iimm as long;
+                    for ai in 0..ins.arg_cnt {
+                        if ai < 6 {
+                            save li: long = astart + ai;
+                            if li < 512 {
+                                save av: long = l.args[li];
+                                if av > 0 && av < 256 && pos > live_e[av] { live_e[av] = pos; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Extend live_e across backward jumps (loops!)
+    save lbl_pos: mut [long; 256..257] = alloc(long, 256);
+    for idx2 in 0..n_inst {
+        if idx2 < 2048 && l.insts[idx2].op == LOp::Label {
+            save ex: long = l.insts[idx2].extra;
+            if ex < 256 { lbl_pos[ex] = idx2 + 1; }
+        }
+    }
+    for idx3 in 0..n_inst {
+        if idx3 < 2048 && l.insts[idx3].op == LOp::Jmp {
+            save ex: long = l.insts[idx3].extra;
+            if ex < 256 {
+                save target_p: long = lbl_pos[ex];
+                save jmp_p: long = idx3 + 1;
+                if target_p > 0 && target_p < jmp_p {
+                    for v in 1..l.vreg_cnt {
+                        if v < 256 && live_s[v] <= target_p && live_e[v] >= target_p && live_e[v] < jmp_p {
+                            live_e[v] = jmp_p;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Mark vregs live across or used by any Call (so Call args never collide with ABI regs!)
+    for idx4 in 0..n_inst {
+        if idx4 < 2048 && l.insts[idx4].op == LOp::Call {
+            save cp: long = idx4 + 1;
+            for v in 1..l.vreg_cnt {
+                if v < 256 && live_s[v] < cp && live_e[v] >= cp {
+                    crosses[v] = 1;
+                }
+            }
+        }
+    }
+
+    // 2. Linear-Scan Allocation over 6 caller-saved + 4 callee-saved GPRs!
+    // Caller-saved pool: r8(8), r9(9), r10(10), r11(11), rdi(7), rsi(6) (rdx kept free for div!)
+    // Callee-saved pool: rbx(3), r12(12), r13(13), r14(14)
+    save pool: [byte in 0..16; 10] = [8, 9, 10, 11, 7, 6, 3, 12, 13, 14];
+    save v_reg: mut [byte; 256..257] = alloc(byte, 256);
+    save v_slot: mut [long; 256..257] = alloc(long, 256);
+    save mut used_callee: [byte; 4] = [0, 0, 0, 0]; // rbx, r12, r13, r14
+    save mut next_spill: long in 0..256 = 0;
+
+    for v in 1..l.vreg_cnt {
+        if v >= 256 || live_s[v] == 999999 { continue; }
+        save mut start_p: long in 0..11 = 0;
+        if crosses[v] == 1 { start_p = 6; } // must use callee-saved!
+        save mut chosen: byte in 0..16 = 0;
+        for pi3 in start_p..10 {
+            if pi3 < 10 {
+                save cand: byte in 0..16 = pool[pi3];
+                // Check if `cand` overlaps with any already-allocated vreg `u < v`
+                save mut busy: bool = false;
+                for u in 1..v {
+                    if u < 256 && v_reg[u] == cand {
+                        if live_s[u] <= live_e[v] && live_s[v] <= live_e[u] {
+                            busy = true;
+                            break;
+                        }
+                    }
+                }
+                if !busy {
+                    chosen = cand;
+                    if pi3 >= 6 { used_callee[pi3 - 6] = 1; }
+                    break;
+                }
+            }
+        }
+        if chosen != 0 {
+            v_reg[v] = chosen;
+        } else {
+            // Spill to stack slot (offset by 4 if callee regs saved)
+            v_slot[v] = 4 + next_spill;
+            if next_spill < 250 { next_spill = next_spill + 1; }
+        }
+    }
+
+    save need_callee: bool = (used_callee[0] == 1 || used_callee[1] == 1 || used_callee[2] == 1 || used_callee[3] == 1);
+    save need_frame: bool = (need_callee || next_spill > 0 || h.fns[fid].has_calls == 1 || raw_pcnt > 4);
+
+    // 3. Emit x86-64 prologue (frameless if leaf + zero spills + zero callee-saved!)
+    c.fns[fid].code_off = c.code_len;
+    save mut fpatch: long = 0;
+    if need_frame {
+        emit8(c, 0x55); // push rbp
+        emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xE5); // mov rbp, rsp
+        fpatch = emit_sub_rsp_imm32(c);
+        if used_callee[0] == 1 { emit_store_slot(c, 0, 3); }
+        if used_callee[1] == 1 { emit_store_slot(c, 1, 12); }
+        if used_callee[2] == 1 { emit_store_slot(c, 2, 13); }
+        if used_callee[3] == 1 { emit_store_slot(c, 3, 14); }
+    }
+
+    // Move incoming ABI parameters (rdi, rsi, rdx, rcx, r8, r9) to their allocated vregs!
+    save abi_regs: [byte in 0..16; 6] = [7, 6, 2, 1, 8, 9];
+    if raw_pcnt <= 4 {
+        for p1 in 0..raw_pcnt {
+            if p1 < 6 {
+                save pv: long = raw_p_vreg[p1];
+                if pv > 0 && pv < 256 && live_s[pv] != 999999 {
+                    lir_store_vreg(c, pv, abi_regs[p1], v_reg, v_slot);
+                }
+            }
+        }
+    } else {
+        for p2 in 0..raw_pcnt {
+            if p2 < 6 {
+                save pv: long = raw_p_vreg[p2];
+                if pv > 0 && pv < 256 && live_s[pv] != 999999 {
+                    emit_store_slot(c, 4 + next_spill + p2, abi_regs[p2]);
+                }
+            }
+        }
+        for p3 in 0..raw_pcnt {
+            if p3 < 6 {
+                save pv: long = raw_p_vreg[p3];
+                if pv > 0 && pv < 256 && live_s[pv] != 999999 {
+                    emit_load_slot(c, 0, 4 + next_spill + p3);
+                    lir_store_vreg(c, pv, 0, v_reg, v_slot);
+                }
+            }
+        }
+        if next_spill < 240 { next_spill = next_spill + 6; }
+    }
+
+    // 4. Emit every LIR instruction
+    save lbl_off: mut [long; 256..257] = alloc(long, 256);
+    save j_pos: mut [long; 512..513] = alloc(long, 512);
+    save j_lbl: mut [long; 512..513] = alloc(long, 512);
+    save mut j_cnt: long in 0..513 = 0;
+
+    for ii in 0..n_inst {
+        if ii >= 2048 { break; }
+        save ins: LInst = l.insts[ii];
+        match ins.op {
+            LOp::Nop => {}
+            LOp::Label => {
+                save ex: long = ins.extra;
+                if ex < 256 { lbl_off[ex] = c.code_len; }
+            }
+            LOp::MovImm => {
+                save dr: byte = v_reg[ins.dst];
+                if dr > 0 && dr < 16 {
+                    emit_mov_r64_imm(c, dr, bits(ins.imm));
+                } else {
+                    emit_mov_r64_imm(c, 0, bits(ins.imm));
+                    emit_store_slot(c, v_slot[ins.dst], 0);
+                }
+            }
+            LOp::Mov => {
+                save dr: byte = v_reg[ins.dst];
+                if dr > 0 && dr < 16 {
+                    lir_load_vreg(c, dr, ins.a, v_reg, v_slot);
+                } else {
+                    lir_load_vreg(c, 0, ins.a, v_reg, v_slot);
+                    emit_store_slot(c, v_slot[ins.dst], 0);
+                }
+            }
+            LOp::Neg => {
+                lir_load_vreg(c, 0, ins.a, v_reg, v_slot);
+                emit8(c, 0x48); emit8(c, 0xF7); emit8(c, 0xD8); // neg rax
+                lir_store_vreg(c, ins.dst, 0, v_reg, v_slot);
+            }
+            LOp::NotBool => {
+                lir_load_vreg(c, 0, ins.a, v_reg, v_slot);
+                emit8(c, 0x48); emit8(c, 0x83); emit8(c, 0xF8); emit8(c, 0x00);
+                emit8(c, 0x0F); emit8(c, 0x94); emit8(c, 0xC0);
+                emit8(c, 0x0F); emit8(c, 0xB6); emit8(c, 0xC0);
+                lir_store_vreg(c, ins.dst, 0, v_reg, v_slot);
+            }
+            LOp::BitNot => {
+                lir_load_vreg(c, 0, ins.a, v_reg, v_slot);
+                emit8(c, 0x48); emit8(c, 0xF7); emit8(c, 0xD0); // not rax
+                if ins.op_code == 8 { emit8(c, 0x48); emit8(c, 0x25); emit32(c, 0xFF); }
+                else if ins.op_code == 16 { emit8(c, 0x48); emit8(c, 0x25); emit32(c, 0xFFFF); }
+                else if ins.op_code == 32 { emit8(c, 0x89); emit8(c, 0xC0); }
+                lir_store_vreg(c, ins.dst, 0, v_reg, v_slot);
+            }
+            LOp::AluImm => {
+                lir_load_vreg(c, 0, ins.a, v_reg, v_slot);
+                save mut fake_a: Ty = int_ty(ins.signed, 64);
+                if ins.nonneg == 1 { fake_a.lo = 0; }
+                if !emit_binop_const_rhs(c, ins.op_code, fake_a, ins.imm, ins.signed) {
+                    emit_mov_r64_imm(c, 1, bits(ins.imm));
+                    emit_binop(c, ins.op_code, ins.signed);
+                }
+                lir_store_vreg(c, ins.dst, 0, v_reg, v_slot);
+            }
+            LOp::Alu => {
+                lir_load_vreg(c, 0, ins.a, v_reg, v_slot);
+                lir_load_vreg(c, 1, ins.b, v_reg, v_slot);
+                emit_binop(c, ins.op_code, ins.signed);
+                lir_store_vreg(c, ins.dst, 0, v_reg, v_slot);
+            }
+            LOp::CmpImm => {
+                lir_load_vreg(c, 0, ins.a, v_reg, v_slot);
+                emit_cmp_imm(c, ins.op_code, ins.imm, ins.signed);
+                lir_store_vreg(c, ins.dst, 0, v_reg, v_slot);
+            }
+            LOp::Cmp => {
+                lir_load_vreg(c, 0, ins.a, v_reg, v_slot);
+                lir_load_vreg(c, 1, ins.b, v_reg, v_slot);
+                emit_cmp(c, ins.op_code, ins.signed);
+                lir_store_vreg(c, ins.dst, 0, v_reg, v_slot);
+            }
+            LOp::LoadMem => {
+                lir_load_vreg(c, 0, ins.a, v_reg, v_slot);
+                save off_s: signed long = ins.imm;
+                if off_s >= 0 { emit_load_rax_off(c, off_s as long); }
+                lir_store_vreg(c, ins.dst, 0, v_reg, v_slot);
+            }
+            LOp::StoreMem => {
+                lir_load_vreg(c, 0, ins.a, v_reg, v_slot);
+                lir_load_vreg(c, 2, ins.b, v_reg, v_slot);
+                save off_s: signed long = ins.imm;
+                if off_s >= 0 { emit_store_rax_off_rdx(c, off_s as long); }
+            }
+            LOp::LoadIdx => {
+                lir_load_vreg(c, 0, ins.a, v_reg, v_slot);
+                lir_load_vreg(c, 1, ins.b, v_reg, v_slot);
+                emit_load_elem(c, ins.op_code as long, ins.signed);
+                lir_store_vreg(c, ins.dst, 0, v_reg, v_slot);
+            }
+            LOp::IdxAddr => {
+                lir_load_vreg(c, 0, ins.a, v_reg, v_slot);
+                lir_load_vreg(c, 1, ins.b, v_reg, v_slot);
+                save esz_s: signed long = ins.imm;
+                if esz_s > 1 {
+                    emit_mov_r64_imm(c, 2, esz_s as long);
+                    emit8(c, 0x48); emit8(c, 0x0F); emit8(c, 0xAF); emit8(c, 0xCA); // imul rcx, rdx
+                }
+                emit8(c, 0x48); emit8(c, 0x01); emit8(c, 0xC8); // add rax, rcx
+                lir_store_vreg(c, ins.dst, 0, v_reg, v_slot);
+            }
+            LOp::StoreIdx => {
+                lir_load_vreg(c, 0, ins.a, v_reg, v_slot);
+                lir_load_vreg(c, 1, ins.b, v_reg, v_slot);
+                save ev: long = ins.extra;
+                if ev < 256 { lir_load_vreg(c, 2, ev, v_reg, v_slot); }
+                emit_store_elem(c, ins.op_code as long);
+            }
+            LOp::Jmp => {
+                if j_cnt < 512 {
+                    j_pos[j_cnt] = emit_jmp_placeholder(c);
+                    j_lbl[j_cnt] = ins.extra;
+                    j_cnt = j_cnt + 1;
+                }
+            }
+            LOp::JmpIfZero => {
+                lir_load_vreg(c, 0, ins.a, v_reg, v_slot);
+                if j_cnt < 512 {
+                    j_pos[j_cnt] = emit_test_jz(c);
+                    j_lbl[j_cnt] = ins.extra;
+                    j_cnt = j_cnt + 1;
+                }
+            }
+            LOp::JmpCmpImm => {
+                lir_load_vreg(c, 0, ins.a, v_reg, v_slot);
+                emit_alu_rax_imm(c, 7, ins.imm); // cmp rax, imm
+                save cc = lir_cmp_cc(ins.op_code, ins.signed);
+                if j_cnt < 512 {
+                    j_pos[j_cnt] = emit_jcc_placeholder(c, cc);
+                    j_lbl[j_cnt] = ins.extra;
+                    j_cnt = j_cnt + 1;
+                }
+            }
+            LOp::JmpCmp => {
+                lir_load_vreg(c, 0, ins.a, v_reg, v_slot);
+                lir_load_vreg(c, 1, ins.b, v_reg, v_slot);
+                emit8(c, 0x48); emit8(c, 0x39); emit8(c, 0xC8); // cmp rax, rcx
+                save cc = lir_cmp_cc(ins.op_code, ins.signed);
+                if j_cnt < 512 {
+                    j_pos[j_cnt] = emit_jcc_placeholder(c, cc);
+                    j_lbl[j_cnt] = ins.extra;
+                    j_cnt = j_cnt + 1;
+                }
+            }
+            LOp::Call => {
+                save iimm: signed long = ins.imm;
+                if iimm >= 0 && iimm < 512 {
+                    save astart: long in 0..512 = iimm as long;
+                    for ai in 0..ins.arg_cnt {
+                        if ai < 6 {
+                            save li: long = astart + ai;
+                            if li < 512 {
+                                save av: long = l.args[li];
+                                if av < 256 {
+                                    lir_load_vreg(c, abi_regs[ai], av, v_reg, v_slot);
+                                }
+                            }
+                        }
+                    }
+                }
+                emit_call_fn(c, ins.extra);
+                lir_store_vreg(c, ins.dst, 0, v_reg, v_slot);
+            }
+            LOp::Ret => {
+                if ins.a > 0 {
+                    lir_load_vreg(c, 0, ins.a, v_reg, v_slot);
+                }
+                if need_frame {
+                    if used_callee[0] == 1 { emit_load_slot(c, 3, 0); }
+                    if used_callee[1] == 1 { emit_load_slot(c, 12, 1); }
+                    if used_callee[2] == 1 { emit_load_slot(c, 13, 2); }
+                    if used_callee[3] == 1 { emit_load_slot(c, 14, 3); }
+                    emit8(c, 0xC9); // leave
+                }
+                emit8(c, 0xC3); // ret
+            }
+        }
+    }
+
+    // Resolve all intra-function label jumps
+    for ji in 0..j_cnt {
+        if ji < 512 {
+            save jl: long = j_lbl[ji];
+            if jl < 256 {
+                patch_jmp(c, j_pos[ji], lbl_off[jl]);
+            }
+        }
+    }
+
+    // Fallback epilogue for void functions
+    if need_frame {
+        if used_callee[0] == 1 { emit_load_slot(c, 3, 0); }
+        if used_callee[1] == 1 { emit_load_slot(c, 12, 1); }
+        if used_callee[2] == 1 { emit_load_slot(c, 13, 2); }
+        if used_callee[3] == 1 { emit_load_slot(c, 14, 3); }
+        emit8(c, 0xC9);
+    }
+    emit8(c, 0xC3);
+
+    if need_frame {
+        save total_slots: long in 0..260 = 4 + next_spill;
+        save frame: long = ((total_slots * 8 + 15) / 16) * 16;
+        patch32(c, fpatch, frame as long);
+    }
+    note(c, "lir: compiled via 2-tier HIR->LIR linear-scan pipeline");
+    ret true;
+}

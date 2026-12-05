@@ -1,0 +1,203 @@
+// ===================== Multi-file Import Loader =====================
+// Recursively resolves `import "rel/path.kd";` relative to the importing file,
+// deduplicating already-loaded files and concatenating them in dependency order.
+
+struct Loader {
+    buf: mut [byte; 524288..524289],
+    buf_len: long in 0..524289,
+    cur_line: long in 1..1048576,
+    seen_buf: mut [byte; 65536..65537],
+    seen_buf_len: long in 0..65537,
+    seen_starts: mut [long; 256..257],
+    seen_lens: mut [long; 256..257],
+    seen_cnt: long in 0..257,
+    spans: mut [FileSpan; 256..257],
+    span_cnt: long in 0..257,
+}
+
+fn loader_push_byte(ld: mut Loader, b: byte) {
+    save p = ld.buf_len;
+    if p < 524288 {
+        ld.buf[p] = b;
+        ld.buf_len = p + 1;
+        if b == '\n' {
+            save cl = ld.cur_line;
+            if cl < 1048575 { ld.cur_line = cl + 1; }
+        }
+    } else {
+        fail("combined source exceeds 512 KiB");
+        exit 1;
+    }
+}
+
+fn path_eq_slice(buf: [byte; ..], start: long, slen: long, other: [byte; ..4096]) -> bool {
+    if slen != len(other) { ret false; }
+    if start >= len(buf) { ret false; }
+    for i in 0..len(other) {
+        save idx: long = start + i;
+        if idx >= len(buf) { ret false; }
+        if buf[idx] != other[i] { ret false; }
+    }
+    ret true;
+}
+
+fn is_loaded(ld: Loader, path: [byte; ..4096]) -> bool {
+    save mut i: long in 0..257 = 0;
+    while i < ld.seen_cnt && i < 256 {
+        if path_eq_slice(ld.seen_buf, ld.seen_starts[i], ld.seen_lens[i], path) {
+            ret true;
+        }
+        i = i + 1;
+    }
+    ret false;
+}
+
+fn mark_loaded(ld: mut Loader, path: [byte; ..4096]) -> long in 0..256 {
+    save cnt = ld.seen_cnt;
+    if cnt >= 256 { fail("too many imported files"); exit 1; }
+    save start = ld.seen_buf_len;
+    save mut i: long = 0;
+    while i < len(path) {
+        save p = ld.seen_buf_len;
+        if p < 65536 {
+            ld.seen_buf[p] = path[i];
+            ld.seen_buf_len = p + 1;
+        } else {
+            fail("import path table overflow");
+            exit 1;
+        }
+        i = i + 1;
+    }
+    ld.seen_starts[cnt] = start;
+    ld.seen_lens[cnt] = len(path);
+    ld.seen_cnt = cnt + 1;
+    ret cnt;
+}
+
+// Join directory of `base_path` with relative `rel` into `out`, returning length <= 4095
+// If `rel` starts with '/', treat it as an absolute path.
+fn join_rel_path(base_path: [byte; ..4096], rel: [byte; ..4096], out: mut [byte; 4096..4097]) -> long in 0..4096 {
+    save mut out_len: long in 0..4096 = 0;
+    if src_at(rel, 0) != '/' {
+        save mut dir_len: long in 0..4096 = 0;
+        save mut i: long = 0;
+        while i < len(base_path) {
+            if base_path[i] == '/' && i < 4095 {
+                dir_len = i + 1;
+            }
+            i = i + 1;
+        }
+        save mut j: long in 0..4096 = 0;
+        while j < dir_len && j < len(base_path) && out_len < 4095 {
+            out[out_len] = base_path[j];
+            out_len = out_len + 1;
+            j = j + 1;
+        }
+    }
+    save mut k: long = 0;
+    while k < len(rel) && out_len < 4095 {
+        out[out_len] = rel[k];
+        out_len = out_len + 1;
+        k = k + 1;
+    }
+    ret out_len;
+}
+
+fn line_starts_import(data: [byte; ..], pos: long) -> bool {
+    if pos >= len(data) { ret false; }
+    ret span_eq_str(data, pos, 6, "import")
+        && (src_at(data, pos + 6) == ' ' || src_at(data, pos + 6) == '\t');
+}
+
+fn load_file_rec(ld: mut Loader, path: [byte; ..4096]) {
+    if is_loaded(ld, path) { ret; }
+    save file_idx = mark_loaded(ld, path);
+
+    save data: [byte; ..] = read_file(path);
+    if len(data) == 0 {
+        fail("failed to read source file (missing or empty)");
+        exit 1;
+    }
+
+    // Pass 1: find all top-level `import "...";` lines and recursively load them first
+    save mut i: long = 0;
+    while i < len(data) {
+        // Skip leading whitespace on this line
+        while i < len(data) {
+            save b: byte = data[i];
+            if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+                i = i + 1;
+            } else {
+                break;
+            }
+        }
+        if i >= len(data) { break; }
+        if line_starts_import(data, i) {
+            i = i + 6;
+            while i < len(data) && (data[i] == ' ' || data[i] == '\t') {
+                i = i + 1;
+            }
+            if i < len(data) && data[i] == '"' {
+                i = i + 1;
+                save rel_buf: mut [byte; 4096..4097] = alloc(byte, 4096);
+                save mut rel_len: long in 0..4096 = 0;
+                while i < len(data) && data[i] != '"' {
+                    if rel_len < 4095 {
+                        rel_buf[rel_len] = data[i];
+                        rel_len = rel_len + 1;
+                    }
+                    i = i + 1;
+                }
+                if i < len(data) && data[i] == '"' { i = i + 1; }
+                save joined: mut [byte; 4096..4097] = alloc(byte, 4096);
+                save jlen = join_rel_path(path, rel_buf[0..rel_len], joined);
+                load_file_rec(ld, joined[0..jlen]);
+            }
+        }
+        // Skip to end of line
+        while i < len(data) && data[i] != '\n' {
+            i = i + 1;
+        }
+        if i < len(data) { i = i + 1; }
+    }
+
+    // Pass 2: append this file's contents, omitting `import "...";` lines
+    save span_start_off: long = ld.buf_len;
+    save span_start_line: long = ld.cur_line;
+    save mut p: long = 0;
+    while p < len(data) {
+        save line_start = p;
+        while p < len(data) && (data[p] == ' ' || data[p] == '\t') {
+            p = p + 1;
+        }
+        if p < len(data) && line_starts_import(data, p) {
+            while p < len(data) && data[p] != '\n' {
+                p = p + 1;
+            }
+            if p < len(data) {
+                loader_push_byte(ld, '\n');
+                p = p + 1;
+            }
+            continue;
+        }
+        p = line_start;
+        while p < len(data) {
+            save b: byte = data[p];
+            loader_push_byte(ld, b);
+            p = p + 1;
+            if b == '\n' { break; }
+        }
+    }
+    loader_push_byte(ld, '\n');
+    save sc = ld.span_cnt;
+    if sc < 256 {
+        ld.spans[sc] = FileSpan {
+            path_start: ld.seen_starts[file_idx],
+            path_len: ld.seen_lens[file_idx],
+            start_off: span_start_off,
+            end_off: ld.buf_len,
+            start_line: span_start_line,
+        };
+        ld.span_cnt = sc + 1;
+    }
+}

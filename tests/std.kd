@@ -1,0 +1,54 @@
+// Run with: ./kind --test -o /tmp/std_tests tests/std.kd && /tmp/std_tests
+import "../std/ascii.kd";
+import "../std/math.kd";
+import "../std/mem.kd";
+
+test "ascii classification" {
+    assert is_digit('7');
+    assert !is_digit('a');
+    assert is_alpha('_');
+    assert is_alnum('Z');
+    assert is_hex('f');
+    assert !is_hex('g');
+    assert is_space('\t');
+}
+
+test "hex_val" {
+    assert hex_val('9') == 9;
+    assert hex_val('a') == 10;
+    assert hex_val('F') == 15;
+}
+
+test "parse_long" {
+    save ok: [byte; 3] = ['1', '2', '3'];
+    match parse_long(ok) {
+        ParseLongResult::Err => { assert false; }
+        ParseLongResult::Ok(v) => { assert v == 123; }
+    }
+    save bad: [byte; 2] = ['1', 'x'];
+    match parse_long(bad) {
+        ParseLongResult::Err => { assert true; }
+        ParseLongResult::Ok(v) => { assert false; }
+    }
+}
+
+test "math" {
+    assert min_long(3, 9) == 3;
+    assert max_long(3, 9) == 9;
+    assert clamp_long(50, 0, 10) == 10;
+    assert gcd(48, 18) == 6;
+}
+
+test "mem" {
+    save mut a: [byte; 4] = [1, 2, 3, 4];
+    save mut b: [byte; 4] = [0, 0, 0, 0];
+    mem_copy(b, a);
+    assert mem_eq(a, b);
+    mem_fill(b, 9);
+    assert !mem_eq(a, b);
+    assert mem_starts_with(a, b[0..0]);
+    match mem_find_byte(a, 3) {
+        ByteIndex::NotFound => { assert false; }
+        ByteIndex::At(i) => { assert i == 2; }
+    }
+}

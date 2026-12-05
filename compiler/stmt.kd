@@ -1,0 +1,1158 @@
+// ===================== Statement Compiler =====================
+
+fn emit_load_var(c: mut Compiler, dst: byte in 0..16, vi: long in 0..512) {
+    save r: byte in 0..16 = c.vars[vi].reg;
+    if r != 0 {
+        emit_mov_r64_r64(c, dst, r);
+    } else {
+        emit_load_slot(c, dst, c.vars[vi].slot);
+    }
+}
+
+fn emit_store_var(c: mut Compiler, vi: long in 0..512, src: byte in 0..16) {
+    save r: byte in 0..16 = c.vars[vi].reg;
+    if r != 0 {
+        emit_mov_r64_r64(c, r, src);
+    } else {
+        emit_store_slot(c, c.vars[vi].slot, src);
+    }
+}
+
+fn push_var(c: mut Compiler, name_start: long, name_len: long, slot: long, len_slot: long, bind_mut: byte, reg: byte in 0..16, decl: Ty, cur: Ty) {
+    save vi = c.var_len;
+    if vi < 512 {
+        save did = intern_ty(c, decl);
+        save cid = intern_ty(c, cur);
+        c.vars[vi] = VarInfo {
+            name_start: name_start, name_len: name_len,
+            slot: slot, len_slot: len_slot, mutable: bind_mut, reg: reg,
+            owned: 0, freed: 0, root_id: vi,
+            decl_ty_id: did, cur_ty_id: cid,
+        };
+        c.var_len = vi + 1;
+    } else {
+        fail("too many variables");
+        exit 1;
+    }
+}
+
+fn is_assign_stmt(c: Compiler) -> bool {
+    save mut p: long = c.pos + 1;
+    while p < 262144 {
+        save k: byte = c.toks[p].kind;
+        if k == 42 { ret true; }
+        if k == 39 {
+            if p + 2 < 262144 { p = p + 2; continue; }
+            ret false;
+        }
+        if k == 34 {
+            save mut depth: long in 0..1001 = 1;
+            p = p + 1;
+            while p < 262144 && depth > 0 {
+                save kk: byte = c.toks[p].kind;
+                if kk == 34 { if depth < 1000 { depth = depth + 1; } }
+                else if kk == 35 { depth = depth - 1; }
+                else if kk == 0 { ret false; }
+                p = p + 1;
+            }
+            continue;
+        }
+        ret false;
+    }
+    ret false;
+}
+
+fn compile_assign_stmt(c: mut Compiler) {
+    save name: Tok = expect_ident(c);
+    save vi: long = find_var(c, name.start, name.len);
+    if vi >= 512 { fail_at(c, "unknown variable in assignment"); exit 1; }
+    if c.vars[vi].freed == 1 { fail_at(c, "use after free: variable was already freed"); }
+    save vslot: long = c.vars[vi].slot;
+    save vlslot: long = c.vars[vi].len_slot;
+    save vmut: byte = c.vars[vi].mutable;
+    save decl: Ty = get_ty(c, c.vars[vi].decl_ty_id);
+    save mut t: Ty = get_ty(c, c.vars[vi].cur_ty_id);
+
+    // Simple variable assignment: `name = rhs;`
+    if eat(c, 42) {
+        if vmut == 0 { fail_at(c, "cannot assign to immutable variable"); }
+        save outer_ieee: byte = c.ieee_ctx;
+        if decl.is_ieee != 0 { c.ieee_ctx = decl.is_ieee; }
+        c.expr_root_id = 999999;
+        save rt: Ty = compile_expr(c);
+        save rhs_root: long = c.expr_root_id;
+        c.ieee_ctx = outer_ieee;
+        save mut chk: Ty = decl;
+        if chk.kind == TyKind::Struct { chk.mutable = 0; }
+        check_assignable(c, rt, chk);
+        coerce_float_lit(c, rt, decl);
+        if is_byref_ty(decl) {
+            emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC6);
+            emit_load_var(c, 7, vi);
+            emit_memcpy_rdi_rsi(c, decl.elem_size);
+        } else if decl.kind == TyKind::Slice {
+            emit_store_slot(c, vslot, 0);
+            emit_store_slot(c, vlslot, 2);
+            c.vars[vi].cur_ty_id = c.vars[vi].decl_ty_id;
+            if rhs_root < 999999 { c.vars[vi].root_id = rhs_root; } else { c.vars[vi].root_id = vi; }
+        } else {
+            emit_store_var(c, vi, 0);
+            save mut flow: Ty = rt;
+            flow.bits = decl.bits;
+            flow.signed = decl.signed;
+            flow.is_lit = 0;
+            c.vars[vi].cur_ty_id = intern_ty(c, flow);
+        }
+        expect(c, 36, "expected `;`");
+        ret;
+    }
+
+    // Postfix lvalue assignment
+    emit_load_var(c, 0, vi);
+    if t.kind == TyKind::Slice {
+        emit_load_slot(c, 2, vlslot);
+        t.len_fact_kind = LenFactKind::Is;
+        t.len_fact_id = vlslot;
+    } else if t.kind == TyKind::Array {
+        emit_mov_r64_imm(c, 2, t.len_lo as long);
+    }
+
+    while true {
+        if eat(c, 39) { // .field
+            save fname: Tok = expect_ident(c);
+            if t.kind != TyKind::Struct { fail_at(c, "field assignment on non-struct"); }
+            save fi: long = find_field(c, t.struct_id, fname.start, fname.len);
+            if fi >= 2048 { fail_at(c, "unknown struct field"); exit 1; }
+            save foff: long in 0..65536 = c.fields[fi].offset;
+            save mut ft: Ty = get_ty(c, c.fields[fi].ty_id);
+            if eat(c, 42) {
+                if t.mutable == 0 { fail_at(c, "cannot mutate field of immutable struct"); }
+                save ps: long = alloc_slot(c);
+                emit_store_slot(c, ps, 0);
+                save outer_ieee: byte = c.ieee_ctx;
+                if ft.is_ieee != 0 { c.ieee_ctx = ft.is_ieee; }
+                save mut rt: Ty = empty_ty();
+                if ft.kind == TyKind::Array && peek_kind(c) == 34 {
+                    save _lb: bool = eat(c, 34);
+                    rt = compile_array_lit(c, ft);
+                } else {
+                    rt = compile_expr(c);
+                }
+                c.ieee_ctx = outer_ieee;
+                check_assignable(c, rt, ft);
+                coerce_float_lit(c, rt, ft);
+                if ft.kind == TyKind::Slice {
+                    save s1: long = alloc_slot(c);
+                    save s2: long = alloc_slot(c);
+                    emit_store_slot(c, s1, 0);
+                    emit_store_slot(c, s2, 2);
+                    emit_load_slot(c, 0, ps);
+                    emit_load_slot(c, 2, s1);
+                    emit_store_rax_off_rdx(c, foff);
+                    emit_load_slot(c, 2, s2);
+                    emit_store_rax_off_rdx(c, foff + 8);
+                } else if is_byref_ty(ft) {
+                    emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC6); // mov rsi, rax
+                    emit_load_slot(c, 0, ps);
+                    if foff > 0 { emit_alu_rax_imm(c, 0, foff as signed long); }
+                    emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC7); // mov rdi, rax
+                    emit_memcpy_rdi_rsi(c, ft.elem_size);
+                } else if ft.kind == TyKind::Array {
+                    emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC6); // mov rsi, rax
+                    emit_load_slot(c, 0, ps);
+                    if foff > 0 { emit_alu_rax_imm(c, 0, foff as signed long); }
+                    emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC7); // mov rdi, rax
+                    save mut asz: long = 8;
+                    save flen: long = ft.len_lo;
+                    save fes: long = ft.elem_size;
+                    if flen < 65500 && fes < 65500 {
+                        save raw_sz: long = flen * fes;
+                        if raw_sz < 65500 { asz = (((raw_sz + 7) / 8) * 8) as long; }
+                    }
+                    emit_memcpy_rdi_rsi(c, asz);
+                } else {
+                    emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC2);
+                    emit_load_slot(c, 0, ps);
+                    emit_store_rax_off_rdx(c, foff);
+                }
+                expect(c, 36, "expected `;`");
+                ret;
+            }
+            if ft.kind == TyKind::Slice {
+                emit8(c, 0x48); emit8(c, 0x8B); emit8(c, 0x90); emit32(c, (foff + 8) & 0xFFFFFFFF);
+                emit_load_rax_off(c, foff);
+            } else if is_byref_ty(ft) {
+                if foff > 0 { emit_alu_rax_imm(c, 0, foff as signed long); }
+                ft.mutable = t.mutable;
+            } else if ft.kind == TyKind::Array {
+                if foff > 0 { emit_alu_rax_imm(c, 0, foff as signed long); }
+                emit_mov_r64_imm(c, 2, ft.len_lo);
+                ft.mutable = t.mutable;
+            } else {
+                emit_load_rax_off(c, foff);
+            }
+            t = ft;
+        } else if eat(c, 34) { // [idx]
+            if t.kind != TyKind::Slice && t.kind != TyKind::Array { fail_at(c, "cannot index non-sequence"); }
+            save ps: long = alloc_slot(c);
+            emit_store_slot(c, ps, 0);
+            save it: Ty = compile_expr(c);
+            expect(c, 35, "expected `]`");
+            check_index_bounds(c, t, it);
+            save is: long = alloc_slot(c);
+            emit_store_slot(c, is, 0);
+            save mut elem: Ty = empty_ty();
+            save etid: long = t.elem_ty_id;
+            if etid < 65536 { elem = get_ty(c, etid); }
+            if eat(c, 42) {
+                if t.mutable == 0 { fail_at(c, "cannot write to immutable array/slice"); }
+                save outer_ieee: byte = c.ieee_ctx;
+                if elem.is_ieee != 0 { c.ieee_ctx = elem.is_ieee; }
+                save rt: Ty = compile_expr(c);
+                c.ieee_ctx = outer_ieee;
+                check_assignable(c, rt, elem);
+                coerce_float_lit(c, rt, elem);
+                if is_byref_ty(elem) {
+                    emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC6);
+                    emit_load_slot(c, 7, ps);
+                    emit_load_slot(c, 1, is);
+                    if t.elem_size > 1 {
+                        emit_mov_r64_imm(c, 2, t.elem_size as long);
+                        emit8(c, 0x48); emit8(c, 0x0F); emit8(c, 0xAF); emit8(c, 0xCA);
+                    }
+                    emit8(c, 0x48); emit8(c, 0x01); emit8(c, 0xCF);
+                    emit_memcpy_rdi_rsi(c, t.elem_size);
+                } else {
+                    emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC2);
+                    emit_load_slot(c, 0, ps);
+                    emit_load_slot(c, 1, is);
+                    emit_store_elem(c, t.elem_size);
+                }
+                expect(c, 36, "expected `;`");
+                ret;
+            }
+            emit_load_slot(c, 0, ps);
+            emit_load_slot(c, 1, is);
+            if t.elem_size > 1 {
+                emit_mov_r64_imm(c, 2, t.elem_size as long);
+                emit8(c, 0x48); emit8(c, 0x0F); emit8(c, 0xAF); emit8(c, 0xCA);
+            }
+            emit8(c, 0x48); emit8(c, 0x01); emit8(c, 0xC8);
+            elem.mutable = t.mutable;
+            t = elem;
+        } else {
+            fail_at(c, "invalid assignment target");
+            exit 1;
+        }
+    }
+}
+
+// Returns true if block definitely terminates (ret/exit/break/continue)
+fn compile_block(c: mut Compiler) -> bool {
+    expect(c, 32, "expected `{`");
+    save saved_vars = c.var_len;
+    save mut term: bool = false;
+    while peek_kind(c) != 33 && peek_kind(c) != 0 {
+        if term { fail_at(c, "unreachable code after ret/exit/break/continue"); }
+        term = compile_stmt(c);
+    }
+    expect(c, 33, "expected `}`");
+    c.var_len = saved_vars;
+    ret term;
+}
+
+fn compile_if(c: mut Compiler) -> bool {
+    expect(c, 16, "expected `if`");
+    save cond_sp = c.next_slot;
+    save cond_pbo = c.path_buf_off;
+    save ct: Ty = compile_expr(c);
+    if c.path_buf_off == cond_pbo { c.next_slot = cond_sp; }
+    if ct.kind != TyKind::Bool { fail_at(c, "`if` condition must be a bool"); }
+
+    // Snapshot facts and var state
+    save f_false: mut [Fact; 16..17] = alloc(Fact, 16);
+    save mut ff_cnt: long in 0..17 = 0;
+    while ff_cnt < c.fact_f_len && ff_cnt < 16 {
+        f_false[ff_cnt] = c.facts_f[ff_cnt];
+        ff_cnt = ff_cnt + 1;
+    }
+
+    save pre_snap: mut [long; 512..513] = alloc(long, 512);
+    save pre_freed: mut [byte; 512..513] = alloc(byte, 512);
+    save mut vi: long in 0..513 = 0;
+    while vi < c.var_len && vi < 512 {
+        pre_snap[vi] = c.vars[vi].cur_ty_id;
+        pre_freed[vi] = c.vars[vi].freed;
+        vi = vi + 1;
+    }
+    save pre_argc: signed long = c.min_argc;
+
+    save mut cond_const: byte in 0..3 = 2;
+    if ct.is_lit == 1 {
+        if ct.lo == 0 { cond_const = 0; } else { cond_const = 1; }
+    }
+
+    // Dead-branch elimination when condition is statically proven true or false
+    // (Dead branch is still type-checked, then its emitted code/fixups are rewound!)
+    if cond_const == 1 {
+        apply_facts_true(c);
+        save then_term: bool = compile_block(c);
+        save then_argc: signed long = c.min_argc;
+        save then_snap: mut [long; 512..513] = alloc(long, 512);
+        vi = 0;
+        while vi < c.var_len && vi < 512 {
+            then_snap[vi] = c.vars[vi].cur_ty_id;
+            vi = vi + 1;
+        }
+        if eat(c, 17) {
+            vi = 0;
+            while vi < c.var_len && vi < 512 {
+                save tid: long = pre_snap[vi];
+                if tid < 65536 { c.vars[vi].cur_ty_id = tid; }
+                vi = vi + 1;
+            }
+            c.min_argc = pre_argc;
+            save mut fi: long in 0..17 = 0;
+            while fi < ff_cnt && fi < 16 {
+                apply_single_fact(c, f_false[fi]);
+                fi = fi + 1;
+            }
+            save dead_code = c.code_len;
+            save dead_fix = c.fixup_len;
+            save dead_brk = c.break_len;
+            if peek_kind(c) == 16 {
+                save _dt: bool = compile_if(c);
+            } else {
+                save _dt: bool = compile_block(c);
+            }
+            c.code_len = dead_code;
+            c.fixup_len = dead_fix;
+            c.break_len = dead_brk;
+            note(c, "opt: dead else branch removed");
+            c.min_argc = then_argc;
+            vi = 0;
+            while vi < c.var_len && vi < 512 {
+                save tid: long = then_snap[vi];
+                if tid < 65536 { c.vars[vi].cur_ty_id = tid; }
+                vi = vi + 1;
+            }
+        }
+        ret then_term;
+    }
+    if cond_const == 0 {
+        save dead_code = c.code_len;
+        save dead_fix = c.fixup_len;
+        save dead_brk = c.break_len;
+        apply_facts_true(c);
+        save _dt: bool = compile_block(c);
+        c.code_len = dead_code;
+        c.fixup_len = dead_fix;
+        c.break_len = dead_brk;
+        note(c, "opt: dead then branch removed");
+        vi = 0;
+        while vi < c.var_len && vi < 512 {
+            save tid: long = pre_snap[vi];
+            if tid < 65536 { c.vars[vi].cur_ty_id = tid; }
+            vi = vi + 1;
+        }
+        c.min_argc = pre_argc;
+        save mut fi: long in 0..17 = 0;
+        while fi < ff_cnt && fi < 16 {
+            apply_single_fact(c, f_false[fi]);
+            fi = fi + 1;
+        }
+        if eat(c, 17) {
+            if peek_kind(c) == 16 {
+                ret compile_if(c);
+            } else {
+                ret compile_block(c);
+            }
+        }
+        ret false;
+    }
+
+    save j_else: long = emit_test_jz(c);
+    apply_facts_true(c);
+    save then_term: bool = compile_block(c);
+    save then_argc: signed long = c.min_argc;
+    save then_snap: mut [long; 512..513] = alloc(long, 512);
+    save then_freed: mut [byte; 512..513] = alloc(byte, 512);
+    vi = 0;
+    while vi < c.var_len && vi < 512 {
+        then_snap[vi] = c.vars[vi].cur_ty_id;
+        then_freed[vi] = c.vars[vi].freed;
+        vi = vi + 1;
+    }
+
+    // Restore pre-if state and apply false facts for else branch
+    vi = 0;
+    while vi < c.var_len && vi < 512 {
+        save tid: long = pre_snap[vi];
+        if tid < 65536 { c.vars[vi].cur_ty_id = tid; }
+        c.vars[vi].freed = pre_freed[vi];
+        vi = vi + 1;
+    }
+    c.min_argc = pre_argc;
+    save mut fi: long in 0..17 = 0;
+    while fi < ff_cnt && fi < 16 {
+        apply_single_fact(c, f_false[fi]);
+        fi = fi + 1;
+    }
+
+    save mut else_term: bool = false;
+    if eat(c, 17) {
+        save j_end: long = emit_jmp_placeholder(c);
+        patch_jmp(c, j_else, c.code_len);
+        if peek_kind(c) == 16 {
+            else_term = compile_if(c);
+        } else {
+            else_term = compile_block(c);
+        }
+        patch_jmp(c, j_end, c.code_len);
+    } else {
+        patch_jmp(c, j_else, c.code_len);
+    }
+
+    // Merge surviving branches cleanly (guard-clause narrowing when one branch terminates!)
+    if !then_term {
+        if else_term {
+            c.min_argc = then_argc;
+            vi = 0;
+            while vi < c.var_len && vi < 512 {
+                save tid: long = then_snap[vi];
+                if tid < 65536 { c.vars[vi].cur_ty_id = tid; }
+                c.vars[vi].freed = then_freed[vi];
+                vi = vi + 1;
+            }
+        } else {
+            if then_argc < c.min_argc { c.min_argc = then_argc; }
+            vi = 0;
+            while vi < c.var_len && vi < 512 {
+                save tid: long = then_snap[vi];
+                if tid < 65536 {
+                    save t_ty: Ty = get_ty(c, tid);
+                    save e_ty: Ty = get_ty(c, c.vars[vi].cur_ty_id);
+                    save d_ty: Ty = get_ty(c, c.vars[vi].decl_ty_id);
+                    save j_ty: Ty = join_ty(t_ty, e_ty, d_ty);
+                    c.vars[vi].cur_ty_id = intern_ty(c, j_ty);
+                }
+                if then_freed[vi] == 1 { c.vars[vi].freed = 1; }
+                vi = vi + 1;
+            }
+        }
+    }
+    ret then_term && else_term;
+}
+
+fn compile_while(c: mut Compiler) {
+    expect(c, 18, "expected `while`");
+    reset_loop_vars(c);
+    save head: long = c.code_len;
+    save cond_sp = c.next_slot;
+    save cond_pbo = c.path_buf_off;
+    save ct: Ty = compile_expr(c);
+    if c.path_buf_off == cond_pbo { c.next_slot = cond_sp; }
+    if ct.kind != TyKind::Bool { fail_at(c, "`while` condition must be a bool"); }
+
+    save pre_snap: mut [long; 512..513] = alloc(long, 512);
+    save pre_freed: mut [byte; 512..513] = alloc(byte, 512);
+    save mut vi: long in 0..513 = 0;
+    while vi < c.var_len && vi < 512 {
+        pre_snap[vi] = c.vars[vi].cur_ty_id;
+        pre_freed[vi] = c.vars[vi].freed;
+        vi = vi + 1;
+    }
+    save pre_argc: signed long = c.min_argc;
+
+    save j_exit: long = emit_test_jz(c);
+    apply_facts_true(c);
+
+    save ld = c.loop_depth;
+    save bstart = c.break_len;
+    if ld < 64 {
+        c.loops[ld] = LoopInfo { head_off: head, break_start: bstart, cont_start: c.cont_len, is_for: 0, var_start: c.var_len };
+        c.loop_depth = ld + 1;
+    } else {
+        fail("loop nesting too deep");
+        exit 1;
+    }
+
+    save _bt: bool = compile_block(c);
+    emit_jmp_to(c, head);
+
+    save exit_off: long = c.code_len;
+    patch_jmp(c, j_exit, exit_off);
+    save mut bi: long in 0..1025 = bstart;
+    while bi < c.break_len && bi < 1024 {
+        patch_jmp(c, c.breaks[bi], exit_off);
+        bi = bi + 1;
+    }
+    c.break_len = bstart;
+    c.loop_depth = ld;
+
+    // Restore head state after loop
+    vi = 0;
+    while vi < c.var_len && vi < 512 {
+        save tid: long = pre_snap[vi];
+        if tid < 65536 { c.vars[vi].cur_ty_id = tid; }
+        vi = vi + 1;
+    }
+    c.min_argc = pre_argc;
+}
+
+fn compile_for(c: mut Compiler) {
+    expect(c, 68, "expected `for`");
+    save vname: Tok = expect_ident(c);
+    expect(c, 23, "expected `in` in for loop");
+
+    save lo_ty: Ty = compile_expr(c);
+    if lo_ty.kind != TyKind::Int || lo_ty.lo < 0 {
+        fail_at(c, "for loop start must be a non-negative integer");
+    }
+    save vreg: byte in 0..16 = alloc_callee_reg(c);
+    save mut islot: long = 0;
+    if vreg != 0 {
+        islot = 100000 + c.var_len;
+        emit_mov_r64_r64(c, vreg, 0);
+    } else {
+        islot = alloc_slot(c);
+        emit_store_slot(c, islot, 0);
+    }
+
+    expect(c, 40, "expected `..` in for loop");
+    save hi_ty: Ty = compile_expr(c);
+    if hi_ty.kind != TyKind::Int || hi_ty.lo < 0 {
+        fail_at(c, "for loop end must be a non-negative integer");
+    }
+    save mut hi_is_const: byte = 0;
+    save mut hi_const: signed long = 0;
+    save mut hi_slot: long = 0;
+    if hi_ty.unbounded_u64 == 0 && hi_ty.lo == hi_ty.hi && fits_i32(hi_ty.lo) {
+        hi_is_const = 1;
+        hi_const = hi_ty.lo;
+    } else {
+        hi_slot = alloc_slot(c);
+        emit_store_slot(c, hi_slot, 0);
+    }
+
+    save mut step_val: signed long = 1;
+    if peek_kind(c) == 1 {
+        save st: Tok = peek_tok(c);
+        if span_eq_str(c.src, st.start, st.len, "step") {
+            save _es: bool = eat(c, 1);
+            save sv: Tok = peek_tok(c);
+            if sv.kind != 2 || sv.val == 0 || sv.val > 2147483647 {
+                fail_at(c, "for loop step must be a positive integer constant");
+                exit 1;
+            }
+            save _ev: bool = eat(c, 2);
+            save svv: long = sv.val;
+            if svv <= 2147483647 { step_val = svv as signed long; }
+        }
+    }
+
+    reset_loop_vars(c);
+    save pre_snap: mut [long; 512..513] = alloc(long, 512);
+    save mut vi: long in 0..513 = 0;
+    while vi < c.var_len && vi < 512 {
+        pre_snap[vi] = c.vars[vi].cur_ty_id;
+        vi = vi + 1;
+    }
+    save pre_argc: signed long = c.min_argc;
+
+    // Build proven induction variable type: lo_ty.lo .. hi_ty.hi (strictly < hi)
+    save mut i_ty: Ty = int_ty(0, 64);
+    i_ty.lo = lo_ty.lo;
+    if hi_ty.unbounded_u64 == 0 {
+        save hhi: signed long = hi_ty.hi;
+        if hhi > 0 {
+            i_ty.hi = hhi - 1;
+        } else {
+            i_ty.hi = 0;
+        }
+        i_ty.unbounded_u64 = 0;
+    }
+    if i_ty.lo > 0 { i_ty.is_nonzero = 1; }
+    if hi_ty.len_fact_kind == LenFactKind::Is {
+        i_ty.len_fact_kind = LenFactKind::Below;
+        i_ty.len_fact_id = hi_ty.len_fact_id;
+    }
+
+    // Noalias fast path: `for i in 0..hi { dst[i] = src[i]; }` -> hardware `rep movsb`!
+    if lo_ty.unbounded_u64 == 0 && lo_ty.lo == 0 && lo_ty.hi == 0 && step_val == 1
+        && peek_kind(c) == 32 && peek_kind_at(c, 1) == 1 && peek_kind_at(c, 2) == 34
+        && peek_kind_at(c, 3) == 1 && peek_kind_at(c, 4) == 35 && peek_kind_at(c, 5) == 42
+        && peek_kind_at(c, 6) == 1 && peek_kind_at(c, 7) == 34 && peek_kind_at(c, 8) == 1
+        && peek_kind_at(c, 9) == 35 && peek_kind_at(c, 10) == 36 && peek_kind_at(c, 11) == 33 {
+        save p0: long in 0..262145 = c.pos;
+        if p0 < 262130 {
+        save t_dst: Tok = c.toks[p0 + 1];
+        save t_i1: Tok = c.toks[p0 + 3];
+        save t_src: Tok = c.toks[p0 + 6];
+        save t_i2: Tok = c.toks[p0 + 8];
+        if span_eq(c.src, t_i1.start, t_i1.len, vname.start, vname.len)
+            && span_eq(c.src, t_i2.start, t_i2.len, vname.start, vname.len) {
+            save dvi: long = find_var(c, t_dst.start, t_dst.len);
+            save svi: long = find_var(c, t_src.start, t_src.len);
+            if dvi < 512 && svi < 512 && c.vars[dvi].freed == 0 && c.vars[svi].freed == 0
+                && c.vars[dvi].root_id != c.vars[svi].root_id {
+                save mut dty: Ty = get_ty(c, c.vars[dvi].cur_ty_id);
+                save mut sty: Ty = get_ty(c, c.vars[svi].cur_ty_id);
+                if (dty.kind == TyKind::Slice || dty.kind == TyKind::Array)
+                    && (sty.kind == TyKind::Slice || sty.kind == TyKind::Array)
+                    && dty.mutable == 1 && dty.is_alias == 0
+                    && dty.elem_size == sty.elem_size && dty.elem_size > 0 {
+                    if dty.kind == TyKind::Slice {
+                        dty.len_fact_kind = LenFactKind::Is;
+                        dty.len_fact_id = c.vars[dvi].len_slot;
+                    }
+                    if sty.kind == TyKind::Slice {
+                        sty.len_fact_kind = LenFactKind::Is;
+                        sty.len_fact_id = c.vars[svi].len_slot;
+                    }
+                    save deid: long = dty.elem_ty_id;
+                    save seid: long = sty.elem_ty_id;
+                    if deid < 65536 && seid < 65536 {
+                        save de: Ty = get_ty(c, deid);
+                        save se: Ty = get_ty(c, seid);
+                        check_index_bounds(c, dty, i_ty);
+                        check_index_bounds(c, sty, i_ty);
+                        check_assignable(c, se, de);
+                        emit_load_var(c, 7, dvi); // rdi = dst.ptr
+                        emit_load_var(c, 6, svi); // rsi = src.ptr
+                        if hi_is_const == 1 {
+                            if hi_const >= 0 { emit_mov_r64_imm(c, 1, hi_const as long); }
+                        } else {
+                            emit_load_slot(c, 1, hi_slot); // rcx = count
+                        }
+                        if dty.elem_size > 1 {
+                            emit_mov_r64_imm(c, 0, dty.elem_size as long);
+                            emit8(c, 0x48); emit8(c, 0x0F); emit8(c, 0xAF); emit8(c, 0xC8); // imul rcx, rax
+                        }
+                        emit8(c, 0xFC); // cld
+                        emit8(c, 0xF3); emit8(c, 0xA4); // rep movsb
+                        c.pos = p0 + 12;
+                        note(c, "noalias loop vectorized to rep movsb");
+                        ret;
+                    }
+                }
+            }
+        }
+        }
+    }
+
+    save head: long = c.code_len;
+    if vreg != 0 {
+        emit_mov_r64_r64(c, 0, vreg);
+    } else {
+        emit_load_slot(c, 0, islot);
+    }
+    if hi_is_const == 1 {
+        emit_alu_rax_imm(c, 7, hi_const); // cmp rax, hi_const
+    } else {
+        emit_load_slot(c, 1, hi_slot);
+        emit8(c, 0x48); emit8(c, 0x39); emit8(c, 0xC8); // cmp rax, rcx
+    }
+    save j_exit: long = emit_jcc_placeholder(c, 3); // jae exit (unsigned >=)
+
+    save saved_vars = c.var_len;
+    push_var(c, vname.start, vname.len, islot, 0, 0, vreg, i_ty, i_ty);
+
+    save ld = c.loop_depth;
+    save bstart = c.break_len;
+    save cstart = c.cont_len;
+    if ld < 64 {
+        c.loops[ld] = LoopInfo { head_off: head, break_start: bstart, cont_start: cstart, is_for: 1, var_start: saved_vars };
+        c.loop_depth = ld + 1;
+    } else {
+        fail("loop nesting too deep");
+        exit 1;
+    }
+
+    save _bt: bool = compile_block(c);
+    c.var_len = saved_vars;
+
+    // Increment step (continue targets here!)
+    save step_off: long = c.code_len;
+    save mut ci: long in 0..1025 = cstart;
+    while ci < c.cont_len && ci < 1024 {
+        patch_jmp(c, c.conts[ci], step_off);
+        ci = ci + 1;
+    }
+    c.cont_len = cstart;
+
+    if vreg != 0 {
+        emit_mov_r64_r64(c, 0, vreg);
+        emit_alu_rax_imm(c, 0, step_val);
+        emit_mov_r64_r64(c, vreg, 0);
+    } else {
+        emit_load_slot(c, 0, islot);
+        emit_alu_rax_imm(c, 0, step_val);
+        emit_store_slot(c, islot, 0);
+    }
+    emit_jmp_to(c, head);
+
+    save exit_off: long = c.code_len;
+    patch_jmp(c, j_exit, exit_off);
+    save mut bi: long in 0..1025 = bstart;
+    while bi < c.break_len && bi < 1024 {
+        patch_jmp(c, c.breaks[bi], exit_off);
+        bi = bi + 1;
+    }
+    c.break_len = bstart;
+    c.loop_depth = ld;
+
+    vi = 0;
+    while vi < c.var_len && vi < 512 {
+        save tid: long = pre_snap[vi];
+        if tid < 65536 { c.vars[vi].cur_ty_id = tid; }
+        vi = vi + 1;
+    }
+    c.min_argc = pre_argc;
+    note(c, "bounded for loop: induction variable proven in range");
+}
+
+fn compile_match(c: mut Compiler) -> bool {
+    expect(c, 64, "expected `match`");
+    save st: Ty = compile_expr(c);
+    if st.kind != TyKind::Enum { fail_at(c, "`match` scrutinee must be an enum"); exit 1; }
+    save eid: long = st.struct_id;
+    if eid >= 128 { fail_at(c, "unknown enum in match"); exit 1; }
+    save vstart: long = c.enums[eid].var_start;
+    if vstart >= 1024 { fail("bad variant start"); exit 1; }
+    save vcnt: long = c.enums[eid].var_count;
+    if vcnt == 0 || vcnt > 64 { fail_at(c, "invalid enum variant count"); exit 1; }
+
+    save scrut_slot: long = alloc_slot(c);
+    emit_store_slot(c, scrut_slot, 0);
+    save tag_slot: long = alloc_slot(c);
+    if st.bits == 64 {
+        emit_load_rax_off(c, 0);
+        emit_store_slot(c, tag_slot, 0);
+    } else {
+        emit_store_slot(c, tag_slot, 0);
+    }
+
+    expect(c, 32, "expected `{` in match");
+    save covered: mut [byte; 64..65] = alloc(byte, 64);
+    save arm_ends: mut [long; 64..65] = alloc(long, 64);
+    save mut arm_cnt: long in 0..65 = 0;
+    save mut has_wild: byte = 0;
+    save mut all_term: bool = true;
+
+    while peek_kind(c) != 33 && peek_kind(c) != 0 {
+        if has_wild == 1 { fail_at(c, "unreachable match arm after `_`"); }
+        save first: Tok = expect_ident(c);
+        // Wildcard `_ => { ... }`
+        if span_eq_str(c.src, first.start, first.len, "_") {
+            save mut uncovered: long in 0..65 = 0;
+            save mut ci: long in 0..65 = 0;
+            while ci < vcnt && ci < 64 {
+                if covered[ci] == 0 {
+                    covered[ci] = 1;
+                    if uncovered < 64 { uncovered = uncovered + 1; }
+                }
+                ci = ci + 1;
+            }
+            if uncovered == 0 {
+                fail_at(c, "unreachable wildcard `_`: match is already exhaustive");
+            }
+            has_wild = 1;
+            expect(c, 66, "expected `=>` in match arm");
+            save t_arm: bool = compile_block(c);
+            if !t_arm { all_term = false; }
+            if arm_cnt < 64 {
+                arm_ends[arm_cnt] = emit_jmp_placeholder(c);
+                arm_cnt = arm_cnt + 1;
+            }
+            save _cm: bool = eat(c, 37);
+            continue;
+        }
+
+        // EnumName::Variant[(bind)] => { ... }
+        save arm_eid: long = find_enum(c, first.start, first.len);
+        if arm_eid != eid { fail_at(c, "match arm enum does not match scrutinee type"); }
+        expect(c, 65, "expected `::` in match arm pattern");
+        save vname: Tok = expect_ident(c);
+        save vid: long = find_variant(c, eid, vname.start, vname.len);
+        if vid >= vcnt || vid >= 64 { fail_at(c, "unknown enum variant in match arm"); exit 1; }
+        if covered[vid] == 1 { fail_at(c, "duplicate match arm for enum variant"); }
+        covered[vid] = 1;
+
+        save v_abs: long = vstart + vid;
+        if v_abs >= 1024 { fail("variant overflow"); exit 1; }
+        save v_has_p: byte = c.variants[v_abs].has_payload;
+
+        save mut has_bind: byte = 0;
+        save mut bind_tok: Tok = vname;
+        if eat(c, 30) { // (binding)
+            if v_has_p == 0 { fail_at(c, "unit enum variant has no payload to bind"); }
+            bind_tok = expect_ident(c);
+            expect(c, 31, "expected `)` after payload binding");
+            has_bind = 1;
+        } else if v_has_p == 1 {
+            fail_at(c, "enum variant with payload requires a binding `(name)`");
+        }
+
+        expect(c, 66, "expected `=>` in match arm");
+
+        // Compare tag == vid; jne next_arm
+        emit_load_slot(c, 0, tag_slot);
+        emit_alu_rax_imm(c, 7, vid as signed long); // cmp rax, vid
+        save j_next: long = emit_jcc_placeholder(c, 5); // jne
+
+        save saved_vars = c.var_len;
+        if has_bind == 1 {
+            save pty: Ty = get_ty(c, c.variants[v_abs].ty_id);
+            emit_load_slot(c, 0, scrut_slot);
+            if pty.kind == TyKind::Slice {
+                emit8(c, 0x48); emit8(c, 0x8B); emit8(c, 0x50); emit8(c, 16); // mov rdx, [rax + 16]
+                emit_load_rax_off(c, 8);
+                save ps1: long = alloc_slot(c);
+                save ps2: long = alloc_slot(c);
+                emit_store_slot(c, ps1, 0);
+                emit_store_slot(c, ps2, 2);
+                save mut bty: Ty = pty;
+                bty.len_fact_kind = LenFactKind::Is;
+                bty.len_fact_id = ps2;
+                push_var(c, bind_tok.start, bind_tok.len, ps1, ps2, 0, 0, bty, bty);
+            } else if pty.kind == TyKind::Struct {
+                emit_alu_rax_imm(c, 0, 8);
+                save ps1: long = alloc_slot(c);
+                emit_store_slot(c, ps1, 0);
+                push_var(c, bind_tok.start, bind_tok.len, ps1, 0, 0, 0, pty, pty);
+            } else {
+                emit_load_rax_off(c, 8);
+                save ps1: long = alloc_slot(c);
+                emit_store_slot(c, ps1, 0);
+                push_var(c, bind_tok.start, bind_tok.len, ps1, 0, 0, 0, pty, pty);
+            }
+        }
+
+        save t_arm: bool = compile_block(c);
+        c.var_len = saved_vars;
+        if !t_arm { all_term = false; }
+        if arm_cnt < 64 {
+            arm_ends[arm_cnt] = emit_jmp_placeholder(c);
+            arm_cnt = arm_cnt + 1;
+        }
+        patch_jmp(c, j_next, c.code_len);
+        save _cm: bool = eat(c, 37);
+    }
+    expect(c, 33, "expected `}` after match");
+
+    // Exhaustiveness check
+    save mut ei: long in 0..65 = 0;
+    while ei < vcnt && ei < 64 {
+        if covered[ei] == 0 {
+            fail_at(c, "non-exhaustive match: missing enum variant");
+        }
+        ei = ei + 1;
+    }
+
+    save end_off: long = c.code_len;
+    save mut ai: long in 0..65 = 0;
+    while ai < arm_cnt && ai < 64 {
+        patch_jmp(c, arm_ends[ai], end_off);
+        ai = ai + 1;
+    }
+    note(c, "match proven exhaustive: no default trap needed");
+    ret all_term;
+}
+
+fn ro_text(c: mut Compiler, s: ascii[..]) -> long {
+    save start: long = c.rodata_len;
+    for i in 0..len(s) {
+        emit_robyte(c, s[i]);
+    }
+    ret start;
+}
+
+fn ro_num(c: mut Compiler, v: long in 0..1048576) {
+    if v >= 10 {
+        ro_num(c, v / 10);
+    }
+    emit_robyte(c, (48 + v % 10) as byte);
+}
+
+// write(1, rodata + off, n)
+fn emit_write_ro(c: mut Compiler, off: long, n: long) {
+    emit_lea_rax_rodata(c, off);
+    emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC6);
+    emit_mov_r64_imm(c, 2, n);
+    emit_sys_write(c, 1);
+}
+
+// `test "name" { ... }` runs only under `--test`; otherwise the block is skipped.
+fn compile_test(c: mut Compiler) {
+    expect(c, 69, "expected `test`");
+    save name: Tok = peek_tok(c);
+    expect(c, 3, "expected a string name after `test`");
+    if c.test_mode == 0 {
+        skip_braced_block(c);
+        ret;
+    }
+    save pre: long = ro_text(c, "test ");
+    emit_write_ro(c, pre, 5);
+    emit_write_ro(c, name.start, name.len);
+    save mid: long = ro_text(c, " ... ");
+    emit_write_ro(c, mid, 5);
+    save _t: bool = compile_block(c);
+    save ok: long = ro_text(c, "ok\n");
+    emit_write_ro(c, ok, 3);
+}
+
+fn compile_stmt(c: mut Compiler) -> bool {
+    save k: byte = peek_kind(c);
+    if k == 69 { fail_at(c, "`test` blocks are only allowed at top level"); }
+    if k == 70 { // assert cond;
+        save a_line: long = peek_tok(c).line;
+        save _ea: bool = eat(c, 70);
+        save as_sp = c.next_slot;
+        save as_pbo = c.path_buf_off;
+        save at: Ty = compile_expr(c);
+        if c.path_buf_off == as_pbo { c.next_slot = as_sp; }
+        if at.kind != TyKind::Bool { fail_at(c, "`assert` condition must be a bool"); }
+        expect(c, 36, "expected `;`");
+        save j_ok: long = emit_test_jnz(c);
+        save msg: long = ro_text(c, "assertion failed at line ");
+        if a_line >= 0 && a_line < 1048576 { ro_num(c, a_line); }
+        save _nl: long = ro_text(c, "\n");
+        emit_write_ro(c, msg, sub_u(c.rodata_len, msg));
+        emit_mov_r64_imm(c, 7, 1);
+        emit_sys_exit(c);
+        patch_jmp(c, j_ok, c.code_len);
+        apply_facts_true(c);
+        ret false;
+    }
+    if k == 16 { ret compile_if(c); }
+    if k == 18 { compile_while(c); ret false; }
+    if k == 68 { compile_for(c); ret false; }
+    if k == 64 { ret compile_match(c); }
+    if eat(c, 12) { // save [mut] name[: Type] = expr;
+        save mut is_mut: byte = 0;
+        if eat(c, 13) { is_mut = 1; }
+        save name: Tok = expect_ident(c);
+        save mut has_ty: byte = 0;
+        save mut decl: Ty = empty_ty();
+        if eat(c, 38) {
+            decl = parse_type(c);
+            has_ty = 1;
+        }
+        expect(c, 42, "expected `=` in save");
+        save outer_ieee: byte = c.ieee_ctx;
+        if has_ty == 1 && decl.is_ieee != 0 { c.ieee_ctx = decl.is_ieee; }
+        save rhs_sp = c.next_slot;
+        save rhs_pbo = c.path_buf_off;
+        save mut val_ty: Ty = empty_ty();
+        c.expr_root_id = 999999;
+        if has_ty == 1 && peek_kind(c) == 34 {
+            save _lb: bool = eat(c, 34);
+            val_ty = compile_array_lit(c, decl);
+        } else {
+            val_ty = compile_expr(c);
+        }
+        save init_root: long = c.expr_root_id;
+        c.ieee_ctx = outer_ieee;
+        if val_ty.is_stack == 0 && !is_byref_ty(val_ty) && c.path_buf_off == rhs_pbo {
+            c.next_slot = rhs_sp;
+        }
+
+        save mut final_ty: Ty = val_ty;
+        if has_ty == 1 {
+            if decl.is_text != TextKind::None && decl.is_lit == 1 {
+                // `save s: ascii = "hi";` infers length from initializer
+                decl.len_lo = val_ty.len_lo;
+                decl.len_hi = val_ty.len_hi;
+                decl.is_lit = 0;
+            }
+            check_assignable(c, val_ty, decl);
+            coerce_float_lit(c, val_ty, decl);
+            final_ty = decl;
+            if decl.kind == TyKind::Slice {
+                if is_mut == 0 {
+                    final_ty.len_lo = val_ty.len_lo;
+                    final_ty.len_hi = val_ty.len_hi;
+                }
+                final_ty.is_stack = val_ty.is_stack;
+            }
+            if decl.kind == TyKind::Int && is_mut == 0 && val_ty.len_fact_kind != LenFactKind::None {
+                final_ty.len_fact_kind = val_ty.len_fact_kind;
+                final_ty.len_fact_id = val_ty.len_fact_id;
+            }
+        } else {
+            if val_ty.is_lit == 1 && val_ty.kind == TyKind::Int {
+                final_ty.bits = 32;
+                if val_ty.lo < 0 { final_ty.signed = 1; } else { final_ty.signed = 0; }
+                final_ty.is_lit = 0;
+                if is_mut == 1 {
+                    final_ty.lo = base_int_lo(final_ty.signed, 32);
+                    final_ty.hi = base_int_hi(final_ty.signed, 32);
+                }
+            } else {
+                final_ty.is_lit = 0;
+            }
+        }
+        expect(c, 36, "expected `;`");
+
+        if is_mut == 1 && final_ty.is_text != TextKind::None {
+            fail_at(c, "mutable strings are not supported, use `mut [byte; ..]`");
+        }
+        save mut bind_mut: byte = is_mut;
+        if is_mut == 1 && final_ty.kind == TyKind::Array {
+            final_ty.mutable = 1;
+            bind_mut = 0; // local mutable array: elements mutable, binding fixed
+        }
+        if is_mut == 1 && final_ty.kind == TyKind::Struct {
+            final_ty.mutable = 1;
+        }
+        save mut slot: long = 0;
+        save mut lslot: long = 0;
+        save mut vreg: byte in 0..16 = 0;
+        if is_byref_ty(final_ty) && is_mut == 1 {
+            save mem_off: long = alloc_stack_mem(c, final_ty.elem_size);
+            emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC6);
+            emit_lea_rax_rbp(c, mem_off);
+            emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC7);
+            vreg = alloc_callee_reg(c);
+            if vreg != 0 {
+                slot = 100000 + c.var_len;
+                emit_mov_r64_r64(c, vreg, 0);
+            } else {
+                slot = alloc_slot(c);
+                emit_store_slot(c, slot, 0);
+            }
+            emit_memcpy_rdi_rsi(c, final_ty.elem_size);
+        } else if final_ty.kind == TyKind::Slice {
+            slot = alloc_slot(c);
+            lslot = alloc_slot(c);
+            emit_store_slot(c, slot, 0);
+            emit_store_slot(c, lslot, 2);
+            final_ty.len_fact_kind = LenFactKind::Is;
+            final_ty.len_fact_id = lslot;
+        } else {
+            vreg = alloc_callee_reg(c);
+            if vreg != 0 {
+                slot = 100000 + c.var_len;
+                emit_mov_r64_r64(c, vreg, 0);
+            } else {
+                slot = alloc_slot(c);
+                emit_store_slot(c, slot, 0);
+            }
+        }
+        save mut cur_ty: Ty = final_ty;
+        if is_mut == 1 && final_ty.kind == TyKind::Int {
+            cur_ty.lo = val_ty.lo;
+            cur_ty.hi = val_ty.hi;
+            cur_ty.unbounded_u64 = val_ty.unbounded_u64;
+            cur_ty.is_nonzero = val_ty.is_nonzero;
+        }
+        save new_vi = c.var_len;
+        push_var(c, name.start, name.len, slot, lslot, bind_mut, vreg, final_ty, cur_ty);
+        if new_vi < 512 {
+            if val_ty.is_owned == 1 {
+                c.vars[new_vi].owned = 1;
+            }
+            if init_root < 999999 && (final_ty.kind == TyKind::Slice || (final_ty.kind == TyKind::Struct && is_mut == 0)) {
+                c.vars[new_vi].root_id = init_root;
+            }
+        }
+        ret false;
+    }
+    if eat(c, 19) { // break;
+        expect(c, 36, "expected `;`");
+        if c.loop_depth == 0 { fail_at(c, "`break` can only be used inside a loop"); }
+        save p: long = emit_jmp_placeholder(c);
+        save bl = c.break_len;
+        if bl < 1024 {
+            c.breaks[bl] = p;
+            c.break_len = bl + 1;
+        } else {
+            fail("too many breaks");
+            exit 1;
+        }
+        ret true;
+    }
+    if eat(c, 20) { // continue;
+        expect(c, 36, "expected `;`");
+        save d = c.loop_depth;
+        if d == 0 { fail_at(c, "`continue` can only be used inside a loop"); exit 1; }
+        save ld: long in 0..64 = d - 1;
+        if c.loops[ld].is_for == 1 {
+            save p: long = emit_jmp_placeholder(c);
+            save cl = c.cont_len;
+            if cl < 1024 {
+                c.conts[cl] = p;
+                c.cont_len = cl + 1;
+            } else {
+                fail("too many continues");
+                exit 1;
+            }
+        } else {
+            emit_jmp_to(c, c.loops[ld].head_off);
+        }
+        ret true;
+    }
+    if eat(c, 14) { // ret [expr];
+        if c.in_main == 1 { fail_at(c, "cannot use `ret` at top level, use `exit`"); }
+        save rty: Ty = get_ty(c, c.cur_ret_ty_id);
+        save ret_sp = c.next_slot;
+        save ret_pbo = c.path_buf_off;
+        if eat(c, 36) {
+            if rty.kind != TyKind::Void { fail_at(c, "missing return value"); }
+        } else {
+            if rty.kind == TyKind::Void { fail_at(c, "void function cannot return a value"); }
+            save outer_ieee: byte = c.ieee_ctx;
+            if rty.is_ieee != 0 { c.ieee_ctx = rty.is_ieee; }
+            save vt: Ty = compile_expr(c);
+            c.ieee_ctx = outer_ieee;
+            expect(c, 36, "expected `;`");
+            check_assignable(c, vt, rty);
+            coerce_float_lit(c, vt, rty);
+            if rty.kind == TyKind::Slice && vt.is_stack == 1 {
+                fail_at(c, "cannot return a slice of a local stack array");
+            }
+            if c.has_sret == 1 {
+                emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC6);
+                emit_load_slot(c, 7, c.sret_slot);
+                emit_memcpy_rdi_rsi(c, c.sret_size);
+            }
+        }
+        if c.path_buf_off == ret_pbo { c.next_slot = ret_sp; }
+        emit_fn_restore_regs(c);
+        emit8(c, 0xC9);
+        emit8(c, 0xC3);
+        ret true;
+    }
+    if eat(c, 15) { // exit [expr];
+        save ex_sp = c.next_slot;
+        save ex_pbo = c.path_buf_off;
+        if eat(c, 36) {
+            emit_mov_r64_imm(c, 7, 0);
+        } else {
+            save et: Ty = compile_expr(c);
+            expect(c, 36, "expected `;`");
+            if et.kind != TyKind::Int || et.lo < 0 || et.unbounded_u64 == 1 || et.hi > 255 {
+                fail_at(c, "exit code must be an integer proven in 0..256");
+            }
+            emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xC7);
+        }
+        if c.path_buf_off == ex_pbo { c.next_slot = ex_sp; }
+        emit_sys_exit(c);
+        ret true;
+    }
+    if k == 1 && is_assign_stmt(c) {
+        save as_sp = c.next_slot;
+        save as_pbo = c.path_buf_off;
+        compile_assign_stmt(c);
+        if c.path_buf_off == as_pbo { c.next_slot = as_sp; }
+        ret false;
+    }
+    save es_sp = c.next_slot;
+    save es_pbo = c.path_buf_off;
+    save _et: Ty = compile_expr(c);
+    if c.path_buf_off == es_pbo { c.next_slot = es_sp; }
+    expect(c, 36, "expected `;`");
+    ret false;
+}
+

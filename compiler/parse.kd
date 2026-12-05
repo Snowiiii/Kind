@@ -1,0 +1,706 @@
+// ===================== Type Helpers & Parser =====================
+
+fn find_struct(c: Compiler, start: long, slen: long) -> long {
+    for i in 0..c.struct_len {
+        if i < 256 && span_eq(c.src, c.structs[i].name_start, c.structs[i].name_len, start, slen) {
+            ret i;
+        }
+    }
+    ret 999999;
+}
+
+fn find_enum(c: Compiler, start: long, slen: long) -> long {
+    for i in 0..c.enum_len {
+        if i < 128 && span_eq(c.src, c.enums[i].name_start, c.enums[i].name_len, start, slen) {
+            ret i;
+        }
+    }
+    ret 999999;
+}
+
+fn find_variant(c: Compiler, eid: long, name_start: long, name_len: long) -> long {
+    if eid >= 128 { ret 999999; }
+    save start: long = c.enums[eid].var_start;
+    if start >= 1024 { ret 999999; }
+    save cnt: long = c.enums[eid].var_count;
+    for i in 0..cnt {
+        if i < 1024 {
+            save vi: long = start + i;
+            if vi < 1024 && span_eq(c.src, c.variants[vi].name_start, c.variants[vi].name_len, name_start, name_len) {
+                ret i;
+            }
+        }
+    }
+    ret 999999;
+}
+
+fn find_fn(c: Compiler, start: long, slen: long) -> long {
+    for i in 0..c.fn_len {
+        if i < 512 && span_eq(c.src, c.fns[i].name_start, c.fns[i].name_len, start, slen) {
+            ret i;
+        }
+    }
+    ret 999999;
+}
+
+fn find_var(c: Compiler, start: long, slen: long) -> long {
+    save mut i: long in 0..513 = c.var_len;
+    while i > 0 {
+        i = i - 1;
+        if span_eq(c.src, c.vars[i].name_start, c.vars[i].name_len, start, slen) {
+            ret i;
+        }
+    }
+    ret 999999;
+}
+
+fn find_field(c: Compiler, sid: long, name_start: long, name_len: long) -> long {
+    if sid >= 256 { ret 999999; }
+    save start: long = c.structs[sid].field_start;
+    if start >= 2048 { ret 999999; }
+    save cnt: long = c.structs[sid].field_count;
+    save mut i: long in 0..2048 = 0;
+    while i < cnt && i < 2047 {
+        save fi: long = start + i;
+        if fi < 2048 {
+            if span_eq(c.src, c.fields[fi].name_start, c.fields[fi].name_len, name_start, name_len) {
+                ret fi;
+            }
+        }
+        i = i + 1;
+    }
+    ret 999999;
+}
+
+fn parse_signed_int_lit(c: mut Compiler) -> signed long {
+    save neg: bool = eat(c, 50);
+    save t: Tok = peek_tok(c);
+    if t.kind != 2 { fail_at(c, "expected integer literal in range"); exit 1; }
+    save _e: bool = eat(c, 2);
+    save tv: long = t.val;
+    if tv > 9223372036854775807 { fail_at(c, "range bound too large"); exit 1; }
+    save v = tv as signed long;
+    if neg { ret -v; }
+    ret v;
+}
+
+fn parse_signed_float_lit(c: mut Compiler) -> inf nan double {
+    save neg: bool = eat(c, 50);
+    save t: Tok = peek_tok(c);
+    if t.kind != 4 && t.kind != 2 { fail_at(c, "expected number literal in float range"); exit 1; }
+    save _e: bool = eat(c, t.kind);
+    save v: inf nan double = t.fval;
+    if neg { ret -v; }
+    ret v;
+}
+
+fn ty_elem_size(t: Ty) -> long {
+    match t.kind {
+        TyKind::Int => {
+            if t.bits == 8 { ret 1; }
+            if t.bits == 16 { ret 2; }
+            if t.bits == 32 { ret 4; }
+            ret 8;
+        }
+        TyKind::Bool => { ret 1; }
+        TyKind::Float => {
+            if t.bits == 32 { ret 4; }
+            ret 8;
+        }
+        TyKind::Struct => { ret t.elem_size; }
+        TyKind::Enum => { ret t.elem_size; }
+        _ => { ret 0; }
+    }
+}
+
+fn parse_type(c: mut Compiler) -> Ty {
+    save mut is_mut: byte = 0;
+    save mut is_alias: byte = 0;
+    save mut is_nz: byte = 0;
+    save mut is_ieee: byte = 0;
+    save mut is_own: byte = 0;
+    save mut is_wrap: byte = 0;
+    save mut sign_mode: SignMode = SignMode::NonNeg;
+    while true {
+        if eat(c, 13) { is_mut = 1; continue; }
+        if eat(c, 25) { is_nz = 1; continue; }
+        if peek_kind(c) == 1 {
+            save qt: Tok = peek_tok(c);
+            if span_eq_str(c.src, qt.start, qt.len, "alias") {
+                save _e: bool = eat(c, 1);
+                is_alias = 1;
+                continue;
+            }
+            if span_eq_str(c.src, qt.start, qt.len, "inf") {
+                save _e: bool = eat(c, 1);
+                is_ieee = is_ieee | 1;
+                continue;
+            }
+            if span_eq_str(c.src, qt.start, qt.len, "nan") {
+                save _e: bool = eat(c, 1);
+                is_ieee = is_ieee | 2;
+                continue;
+            }
+            if span_eq_str(c.src, qt.start, qt.len, "own") {
+                save _e: bool = eat(c, 1);
+                is_own = 1;
+                continue;
+            }
+            if span_eq_str(c.src, qt.start, qt.len, "wrap") {
+                save _e: bool = eat(c, 1);
+                is_wrap = 1;
+                continue;
+            }
+            if span_eq_str(c.src, qt.start, qt.len, "pos") {
+                if sign_mode != SignMode::NonNeg { fail_at(c, "duplicate sign qualifier"); }
+                save _e: bool = eat(c, 1);
+                sign_mode = SignMode::Pos;
+                continue;
+            }
+            if span_eq_str(c.src, qt.start, qt.len, "neg") {
+                if sign_mode != SignMode::NonNeg { fail_at(c, "duplicate sign qualifier"); }
+                save _e: bool = eat(c, 1);
+                sign_mode = SignMode::Neg;
+                continue;
+            }
+            if span_eq_str(c.src, qt.start, qt.len, "signed") {
+                if sign_mode != SignMode::NonNeg { fail_at(c, "duplicate sign qualifier"); }
+                save _e: bool = eat(c, 1);
+                sign_mode = SignMode::Signed;
+                continue;
+            }
+        }
+        break;
+    }
+
+    // [T; len] or [T; lo..hi]
+    if eat(c, 34) {
+        if is_nz == 1 || is_ieee != 0 || sign_mode != SignMode::NonNeg { fail_at(c, "numeric qualifiers cannot apply to array/slice"); }
+        save elem: Ty = parse_type(c);
+        if elem.kind == TyKind::Slice || elem.kind == TyKind::Array { fail_at(c, "nested arrays/slices are not supported"); }
+        expect(c, 36, "expected `;` in array/slice type");
+        save mut is_slice: byte = 0;
+        save mut llo: long = 0;
+        save mut lhi: long = 140737488355328; // 1 << 47
+        if eat(c, 40) {
+            is_slice = 1;
+            if peek_kind(c) == 2 {
+                save th: Tok = peek_tok(c);
+                save _e: bool = eat(c, 2);
+                save hv: long = th.val;
+                if hv == 0 || hv > 140737488355329 { fail_at(c, "invalid slice upper bound"); exit 1; }
+                lhi = (hv - 1) as long;
+            }
+        } else {
+            save t_lo: Tok = peek_tok(c);
+            if t_lo.kind != 2 { fail_at(c, "expected length in array/slice type"); exit 1; }
+            save _e: bool = eat(c, 2);
+            llo = t_lo.val;
+            if eat(c, 40) {
+                is_slice = 1;
+                if peek_kind(c) == 2 {
+                    save th: Tok = peek_tok(c);
+                    save _e2: bool = eat(c, 2);
+                    save hv: long = th.val;
+                    if hv <= llo || hv == 0 || hv > 140737488355329 { fail_at(c, "empty or invalid slice range"); exit 1; }
+                    lhi = (hv - 1) as long;
+                }
+            } else {
+                if llo == 0 { fail_at(c, "array length must be at least 1"); exit 1; }
+                lhi = llo;
+            }
+        }
+        expect(c, 35, "expected `]` in array/slice type");
+        if is_mut == 1 && is_slice == 0 { fail_at(c, "`mut` in a type only applies to slices or structs"); }
+        if is_alias == 1 && (is_mut == 0 || is_slice == 0) { fail_at(c, "`alias` only applies to `mut` slices or structs"); }
+        save elem_id = intern_ty(c, elem);
+        save mut res: Ty = empty_ty();
+        if is_slice == 1 { res.kind = TyKind::Slice; } else { res.kind = TyKind::Array; }
+        res.bits = 64;
+        res.mutable = is_mut;
+        res.is_alias = is_alias;
+        res.is_owned = is_own;
+        res.elem_ty_id = elem_id;
+        res.elem_size = ty_elem_size(elem);
+        res.len_lo = llo;
+        res.len_hi = lhi;
+        ret res;
+    }
+
+    // ascii[...] / utf8[...]
+    if peek_kind(c) == 27 || peek_kind(c) == 28 {
+        if is_mut == 1 || is_alias == 1 { fail_at(c, "mutable strings are not supported, use `mut [byte; ..]`"); }
+        save mut tk: TextKind = TextKind::Ascii;
+        if peek_kind(c) == 28 { tk = TextKind::Utf8; }
+        save _e: bool = eat(c, peek_kind(c));
+        save mut is_slice: byte = 0;
+        save mut has_len: byte = 0;
+        save mut llo: long = 0;
+        save mut lhi: long = 140737488355328;
+        if eat(c, 34) {
+            has_len = 1;
+            if eat(c, 40) {
+                is_slice = 1;
+                if peek_kind(c) == 2 {
+                    save th: Tok = peek_tok(c);
+                    save _e2: bool = eat(c, 2);
+                    save hv: long = th.val;
+                    if hv == 0 || hv > 140737488355329 { fail_at(c, "invalid text slice bound"); exit 1; }
+                    lhi = (hv - 1) as long;
+                }
+            } else {
+                save t_lo: Tok = peek_tok(c);
+                if t_lo.kind != 2 { fail_at(c, "expected length in text type"); exit 1; }
+                save _e2: bool = eat(c, 2);
+                llo = t_lo.val;
+                if eat(c, 40) {
+                    is_slice = 1;
+                    if peek_kind(c) == 2 {
+                        save th: Tok = peek_tok(c);
+                        save _e3: bool = eat(c, 2);
+                        save hv: long = th.val;
+                        if hv <= llo || hv == 0 || hv > 140737488355329 { fail_at(c, "empty text slice range"); exit 1; }
+                        lhi = (hv - 1) as long;
+                    }
+                } else {
+                    lhi = llo;
+                }
+            }
+            expect(c, 35, "expected `]` in text type");
+        }
+        save mut u8_t: Ty = int_ty(0, 8);
+        if tk == TextKind::Ascii { u8_t.hi = 127; }
+        save elem_id = intern_ty(c, u8_t);
+        save mut res: Ty = empty_ty();
+        if is_slice == 1 { res.kind = TyKind::Slice; } else { res.kind = TyKind::Array; }
+        res.bits = 64;
+        res.is_text = tk;
+        res.elem_ty_id = elem_id;
+        res.elem_size = 1;
+        res.len_lo = llo;
+        res.len_hi = lhi;
+        if has_len == 0 { res.is_lit = 1; } // length inferred from initializer
+        ret res;
+    }
+
+    // Primitive type name
+    if peek_kind(c) == 29 {
+        if is_mut == 1 || is_alias == 1 { fail_at(c, "`mut` in a type only applies to slices or structs"); }
+        save t: Tok = peek_tok(c);
+        save _e: bool = eat(c, 29);
+        if t.val == 512 { // bool
+            if is_nz == 1 || is_ieee != 0 || sign_mode != SignMode::NonNeg { fail_at(c, "numeric qualifiers cannot apply to bool"); }
+            ret bool_ty();
+        }
+        if t.val == 768 || t.val == 832 { // float / double
+            save mut fbits: byte = 64;
+            if t.val == 768 { fbits = 32; }
+            save mut ft: Ty = float_ty(fbits, is_ieee);
+            save m: inf nan double = float_max(fbits);
+            match sign_mode {
+                SignMode::NonNeg => {
+                    ft.flo = 0.0;
+                    ft.fhi = m;
+                }
+                SignMode::Pos => {
+                    ft.flo = 0.0;
+                    ft.fhi = m;
+                    ft.is_nonzero = 1;
+                }
+                SignMode::Neg => {
+                    ft.flo = -m;
+                    ft.fhi = 0.0;
+                    ft.is_nonzero = 1;
+                }
+                SignMode::Signed => {
+                    ft.flo = -m;
+                    ft.fhi = m;
+                }
+            }
+            if is_nz == 1 { ft.is_nonzero = 1; }
+            if eat(c, 23) { // in lo..hi (inclusive for floats)
+                save flo: inf nan double = parse_signed_float_lit(c);
+                expect(c, 40, "expected `..` in float range");
+                save fhi: inf nan double = parse_signed_float_lit(c);
+                if flo > fhi { fail_at(c, "empty float range"); }
+                if flo < ft.flo || fhi > ft.fhi { fail_at(c, "float range does not fit type"); }
+                if sign_mode == SignMode::Pos && flo <= 0.0 { fail_at(c, "pos float range must be > 0"); }
+                if sign_mode == SignMode::Neg && fhi >= 0.0 { fail_at(c, "neg float range must be < 0"); }
+                ft.flo = flo;
+                ft.fhi = fhi;
+                ft.has_frange = 1;
+                if flo > 0.0 || fhi < 0.0 { ft.is_nonzero = 1; }
+            }
+            ret ft;
+        }
+        if is_ieee != 0 { fail_at(c, "`inf`/`nan` only apply to float types"); }
+        save mut is_sgn: byte = ((t.val >> 8) & 1) as byte;
+        if sign_mode == SignMode::Neg || sign_mode == SignMode::Signed { is_sgn = 1; }
+        save bits: byte = (t.val & 0xFF) as byte;
+        save mut it: Ty = int_ty(is_sgn, bits);
+        it.is_wrap = is_wrap;
+        match sign_mode {
+            SignMode::Pos => {
+                it.lo = 1;
+                it.is_nonzero = 1;
+            }
+            SignMode::Neg => {
+                it.hi = -1;
+                it.is_nonzero = 1;
+            }
+            _ => {}
+        }
+        if is_nz == 1 { it.is_nonzero = 1; }
+        if eat(c, 23) { // in lo..hi (exclusive hi for ints)
+            save lo: signed long = parse_signed_int_lit(c);
+            expect(c, 40, "expected `..` in int range");
+            save hi_excl: signed long = parse_signed_int_lit(c);
+            if hi_excl <= lo || hi_excl <= -9223372036854775807 { fail_at(c, "empty integer range"); exit 1; }
+            save hi: signed long = hi_excl - 1;
+            if lo < it.lo { fail_at(c, "range lower bound does not fit type"); }
+            if it.unbounded_u64 == 0 && hi > it.hi {
+                fail_at(c, "range upper bound does not fit type");
+            }
+            it.lo = lo;
+            it.hi = hi;
+            it.unbounded_u64 = 0;
+            if lo > 0 || hi < 0 { it.is_nonzero = 1; }
+        }
+        ret it;
+    }
+
+    // Enum or Struct type name
+    if peek_kind(c) == 1 {
+        if is_nz == 1 || is_ieee != 0 || sign_mode != SignMode::NonNeg { fail_at(c, "numeric qualifiers cannot apply to struct/enum"); }
+        save t: Tok = expect_ident(c);
+        save eid: long = find_enum(c, t.start, t.len);
+        if eid < 128 {
+            if is_mut == 1 || is_alias == 1 { fail_at(c, "`mut` in a type only applies to slices or structs"); }
+            save mut et: Ty = empty_ty();
+            et.kind = TyKind::Enum;
+            et.struct_id = eid;
+            if c.enums[eid].has_payload == 1 {
+                et.bits = 64;
+                et.elem_size = c.enums[eid].size;
+            } else {
+                et.bits = 8;
+                et.elem_size = 1;
+            }
+            ret et;
+        }
+        if is_alias == 1 && is_mut == 0 { fail_at(c, "`alias` only applies to `mut` slices or structs"); }
+        save sid: long = find_struct(c, t.start, t.len);
+        save mut sz: long = 0;
+        if sid < 256 {
+            sz = c.structs[sid].size;
+        }
+        save mut st: Ty = empty_ty();
+        st.kind = TyKind::Struct;
+        st.bits = 64;
+        st.mutable = is_mut;
+        st.is_alias = is_alias;
+        st.struct_id = sid;
+        st.elem_size = sz;
+        ret st;
+    }
+
+    fail_at(c, "expected type");
+    exit 1;
+}
+
+// ===================== Pass 2: Pre-scan Structs & Functions =====================
+
+fn skip_braced_block(c: mut Compiler) {
+    expect(c, 32, "expected `{`");
+    save mut depth: long in 0..1001 = 1;
+    while depth > 0 {
+        save k: byte = peek_kind(c);
+        if k == 0 { fail_at(c, "unexpected EOF in block"); }
+        if k == 32 {
+            if depth < 1000 { depth = depth + 1; }
+        } else if k == 33 {
+            depth = depth - 1;
+        }
+        save p = c.pos;
+        if p < 262143 { c.pos = p + 1; }
+    }
+}
+
+fn find_param_in_range(c: Compiler, pstart: long, pcnt: long, name_start: long, name_len: long) -> long in 0..65 {
+    if pstart >= 4096 { ret 64; }
+    save mut i: long in 0..65 = 0;
+    while i < pcnt && i < 64 {
+        save pi: long = pstart + i;
+        if pi < 4096 {
+            if span_eq(c.src, c.params[pi].name_start, c.params[pi].name_len, name_start, name_len) {
+                ret i;
+            }
+        }
+        i = i + 1;
+    }
+    ret 64;
+}
+
+fn prescan_decls(c: mut Compiler) {
+    // Pass 1: register all struct names & fields
+    c.pos = 0;
+    while peek_kind(c) != 0 {
+        if eat(c, 11) { // struct
+            save name: Tok = expect_ident(c);
+            if find_struct(c, name.start, name.len) < 256 { fail_at(c, "struct declared twice"); }
+            expect(c, 32, "expected `{` in struct");
+            save fstart = c.field_len;
+            save mut off: long in 0..65536 = 0;
+            save mut zvalid: byte = 1;
+            while peek_kind(c) != 33 && peek_kind(c) != 0 {
+                save fname: Tok = expect_ident(c);
+                expect(c, 38, "expected `:` after field name");
+                save fty: Ty = parse_type(c);
+                if !is_zero_valid_ty(c, fty) { zvalid = 0; }
+                save fty_id = intern_ty(c, fty);
+                save fi = c.field_len;
+                if fi < 2048 {
+                    c.fields[fi] = FieldInfo {
+                        name_start: fname.start, name_len: fname.len,
+                        offset: off, ty_id: fty_id,
+                    };
+                    c.field_len = fi + 1;
+                } else {
+                    fail("too many struct fields");
+                    exit 1;
+                }
+                save mut fsz: long in 0..65536 = 8;
+                save fes: long = fty.elem_size;
+                save flen: long = fty.len_lo;
+                if fty.kind == TyKind::Slice {
+                    fsz = 16;
+                } else if fty.kind == TyKind::Struct || (fty.kind == TyKind::Enum && fty.bits == 64) {
+                    if fes > 0 && fes < 65500 { fsz = fes; }
+                } else if fty.kind == TyKind::Array {
+                    if flen < 65500 && fes < 65500 {
+                        save raw_sz: long = flen * fes;
+                        if raw_sz < 65500 {
+                            fsz = (((raw_sz + 7) / 8) * 8) as long;
+                            if fsz == 0 { fsz = 8; }
+                        } else {
+                            fail_at(c, "array field in struct is too large (max 64 KiB)");
+                        }
+                    } else {
+                        fail_at(c, "array field in struct is too large (max 64 KiB)");
+                    }
+                }
+                save next_off: long = off + fsz;
+                if next_off < 65536 {
+                    off = next_off;
+                } else {
+                    fail_at(c, "struct size exceeds 64 KiB");
+                }
+                save _cm: bool = eat(c, 37);
+            }
+            expect(c, 33, "expected `}` after struct");
+            if c.field_len == fstart { fail_at(c, "struct must have at least one field"); }
+            save si = c.struct_len;
+            if si < 256 {
+                c.structs[si] = StructInfo {
+                    name_start: name.start, name_len: name.len,
+                    field_start: fstart, field_count: sub_u(c.field_len, fstart),
+                    size: off, zero_valid: zvalid,
+                };
+                c.struct_len = si + 1;
+            } else {
+                fail("too many structs");
+                exit 1;
+            }
+        } else if eat(c, 63) { // enum
+            save name: Tok = expect_ident(c);
+            if find_enum(c, name.start, name.len) < 128 || find_struct(c, name.start, name.len) < 256 {
+                fail_at(c, "enum/struct name declared twice");
+            }
+            expect(c, 32, "expected `{` in enum");
+            save vstart = c.variant_len;
+            save mut has_pay: byte = 0;
+            save mut max_psz: long in 0..65536 = 0;
+            save mut zvalid: byte = 1;
+            save mut vidx: long in 0..65 = 0;
+            while peek_kind(c) != 33 && peek_kind(c) != 0 {
+                save vname: Tok = expect_ident(c);
+                save mut v_has_p: byte = 0;
+                save mut vty_id: long in 0..65536 = 0;
+                if eat(c, 30) { // (PayloadTy)
+                    save pty: Ty = parse_type(c);
+                    if pty.kind == TyKind::Array || pty.kind == TyKind::Enum {
+                        fail_at(c, "enum payload must be scalar, slice, or struct");
+                    }
+                    expect(c, 31, "expected `)` after enum payload type");
+                    v_has_p = 1;
+                    has_pay = 1;
+                    vty_id = intern_ty(c, pty);
+                    save mut psz: long in 0..65536 = 8;
+                    save pes: long = pty.elem_size;
+                    if pty.kind == TyKind::Slice {
+                        psz = 16;
+                    } else if pty.kind == TyKind::Struct {
+                        if pes > 0 && pes < 65500 { psz = pes; }
+                    }
+                    if psz > max_psz { max_psz = psz; }
+                    if vidx == 0 && !is_zero_valid_ty(c, pty) { zvalid = 0; }
+                }
+                save vi = c.variant_len;
+                if vi < 1024 {
+                    c.variants[vi] = VariantInfo {
+                        name_start: vname.start, name_len: vname.len,
+                        has_payload: v_has_p, ty_id: vty_id,
+                    };
+                    c.variant_len = vi + 1;
+                } else {
+                    fail("too many enum variants");
+                    exit 1;
+                }
+                if vidx < 64 { vidx = vidx + 1; }
+                save _cm: bool = eat(c, 37);
+            }
+            expect(c, 33, "expected `}` after enum");
+            if c.variant_len == vstart { fail_at(c, "enum must have at least one variant"); }
+            save mut esz: long = 1;
+            if has_pay == 1 { esz = 8 + max_psz; }
+            save ei = c.enum_len;
+            if ei < 128 {
+                c.enums[ei] = EnumInfo {
+                    name_start: name.start, name_len: name.len,
+                    var_start: vstart, var_count: sub_u(c.variant_len, vstart),
+                    has_payload: has_pay, size: esz, zero_valid: zvalid,
+                };
+                c.enum_len = ei + 1;
+            } else {
+                fail("too many enums");
+                exit 1;
+            }
+        } else if peek_kind(c) == 10 {
+            save _fn: bool = eat(c, 10);
+            while peek_kind(c) != 32 && peek_kind(c) != 0 {
+                save p = c.pos;
+                if p < 262143 { c.pos = p + 1; }
+            }
+            skip_braced_block(c);
+        } else {
+            save p = c.pos;
+            if p < 262143 { c.pos = p + 1; }
+        }
+    }
+
+    // Pass 2: register all function signatures
+    c.pos = 0;
+    while peek_kind(c) != 0 {
+        if eat(c, 11) || eat(c, 63) {
+            save _n: Tok = expect_ident(c);
+            skip_braced_block(c);
+        } else if eat(c, 10) {
+            save name: Tok = expect_ident(c);
+            if find_fn(c, name.start, name.len) < 512 { fail_at(c, "function declared twice"); }
+            expect(c, 30, "expected `(`");
+            save pstart = c.param_len;
+            while peek_kind(c) != 31 && peek_kind(c) != 0 {
+                save pname: Tok = expect_ident(c);
+                expect(c, 38, "expected `:`");
+                save pty: Ty = parse_type(c);
+                if pty.is_text != TextKind::None && pty.is_lit == 1 {
+                    fail_at(c, "string parameter needs a length, e.g. ascii[..]");
+                }
+                save pty_id = intern_ty(c, pty);
+                save pi = c.param_len;
+                if pi < 4096 {
+                    c.params[pi] = ParamInfo {
+                        name_start: pname.start, name_len: pname.len, ty_id: pty_id,
+                    };
+                    c.param_len = pi + 1;
+                } else {
+                    fail("too many params");
+                    exit 1;
+                }
+                if !eat(c, 37) { break; }
+            }
+            expect(c, 31, "expected `)`");
+            save mut rty: Ty = empty_ty();
+            if eat(c, 41) {
+                rty = parse_type(c);
+                if rty.kind == TyKind::Array { fail_at(c, "returning fixed arrays is not supported, return a slice"); }
+            }
+            save rty_id = intern_ty(c, rty);
+            save pcnt_now: long = sub_u(c.param_len, pstart);
+            save req_start = c.req_len;
+            if eat(c, 67) { // requires clause1 && clause2 ...
+                while true {
+                    save mut lhs_is_len: byte = 0;
+                    save mut lhs_p: long in 0..64 = 0;
+                    save lt1: Tok = expect_ident(c);
+                    if span_eq_str(c.src, lt1.start, lt1.len, "len") && eat(c, 30) {
+                        save lp_tok: Tok = expect_ident(c);
+                        expect(c, 31, "expected `)` in requires len(...)");
+                        save idx = find_param_in_range(c, pstart, pcnt_now, lp_tok.start, lp_tok.len);
+                        if idx >= 64 { fail_at(c, "unknown parameter in requires"); exit 1; }
+                        lhs_is_len = 1;
+                        lhs_p = idx;
+                    } else {
+                        save idx = find_param_in_range(c, pstart, pcnt_now, lt1.start, lt1.len);
+                        if idx >= 64 { fail_at(c, "unknown parameter in requires"); exit 1; }
+                        lhs_p = idx;
+                    }
+                    save op: byte = peek_kind(c);
+                    if op < 43 || op > 48 { fail_at(c, "expected comparison operator in requires"); exit 1; }
+                    save _eo: bool = eat(c, op);
+                    save mut rhs_is_len: byte = 0;
+                    save mut rhs_p: long in 0..64 = 0;
+                    save mut rhs_c: signed long = 0;
+                    if peek_kind(c) == 2 || peek_kind(c) == 50 {
+                        rhs_is_len = 2;
+                        rhs_c = parse_signed_int_lit(c);
+                    } else {
+                        save rt1: Tok = expect_ident(c);
+                        if span_eq_str(c.src, rt1.start, rt1.len, "len") && eat(c, 30) {
+                            save rp_tok: Tok = expect_ident(c);
+                            expect(c, 31, "expected `)` in requires len(...)");
+                            save idx = find_param_in_range(c, pstart, pcnt_now, rp_tok.start, rp_tok.len);
+                            if idx >= 64 { fail_at(c, "unknown parameter in requires"); exit 1; }
+                            rhs_is_len = 1;
+                            rhs_p = idx;
+                        } else {
+                            save idx = find_param_in_range(c, pstart, pcnt_now, rt1.start, rt1.len);
+                            if idx >= 64 { fail_at(c, "unknown parameter in requires"); exit 1; }
+                            rhs_p = idx;
+                        }
+                    }
+                    save ri = c.req_len;
+                    if ri < 1024 {
+                        c.reqs[ri] = ReqInfo {
+                            lhs_is_len: lhs_is_len, lhs_param: lhs_p, op: op,
+                            rhs_is_len: rhs_is_len, rhs_param: rhs_p, rhs_const: rhs_c,
+                        };
+                        c.req_len = ri + 1;
+                    } else {
+                        fail("too many requires clauses");
+                        exit 1;
+                    }
+                    if !eat(c, 60) { break; } // &&
+                }
+            }
+            save body_tok = c.pos;
+            skip_braced_block(c);
+            save fi = c.fn_len;
+            if fi < 512 {
+                c.fns[fi] = FnInfo {
+                    name_start: name.start, name_len: name.len,
+                    param_start: pstart, param_count: pcnt_now,
+                    req_start: req_start, req_count: sub_u(c.req_len, req_start),
+                    body_tok: body_tok, code_off: 0, ret_ty_id: rty_id,
+                };
+                c.fn_len = fi + 1;
+            } else {
+                fail("too many functions");
+                exit 1;
+            }
+        } else {
+            save p = c.pos;
+            if p < 262143 { c.pos = p + 1; }
+        }
+    }
+}

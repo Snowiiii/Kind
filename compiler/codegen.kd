@@ -1,0 +1,275 @@
+// ===================== Stack & Fact Helpers =====================
+
+fn is_byref_ty(t: Ty) -> bool {
+    ret t.kind == TyKind::Struct || (t.kind == TyKind::Enum && t.bits == 64);
+}
+
+fn alloc_stack_mem(c: mut Compiler, bytes: long) -> long {
+    save mut slots: long in 1..8193 = 1;
+    if bytes > 0 && bytes < 65536 {
+        slots = ((bytes + 7) / 8) as long;
+    }
+    save mut i: long in 0..8193 = 0;
+    while i < slots && i < 8192 {
+        save _s: long = alloc_slot(c);
+        i = i + 1;
+    }
+    ret c.next_slot * 8;
+}
+
+fn push_fact_t(c: mut Compiler, var_id: long, op: byte, other: Ty) {
+    save n = c.fact_t_len;
+    if n < 256 {
+        save oid = intern_ty(c, other);
+        c.facts[n] = Fact { var_id: var_id, op: op, other_ty_id: oid };
+        c.fact_t_len = n + 1;
+    }
+}
+
+fn push_fact_f(c: mut Compiler, var_id: long, op: byte, other: Ty) {
+    save n = c.fact_f_len;
+    if n < 256 {
+        save oid = intern_ty(c, other);
+        c.facts_f[n] = Fact { var_id: var_id, op: op, other_ty_id: oid };
+        c.fact_f_len = n + 1;
+    }
+}
+
+// Re-encode a float literal `fval` in rax as float if target is float
+fn coerce_float_lit(c: mut Compiler, from: Ty, to: Ty) {
+    if from.kind == TyKind::Float && from.is_lit == 1 && to.kind == TyKind::Float && to.bits == 32 {
+        save b32: long = f64_to_f32_bits(bits(from.flo));
+        emit_mov_r64_imm(c, 0, b32);
+    }
+}
+
+fn i64_to_usize(v: signed long) -> long {
+    if v >= 0 { ret v as long; }
+    ret 0;
+}
+
+fn usize_to_i64(v: long) -> signed long {
+    if v <= 9223372036854775807 { ret v as signed long; }
+    ret 9223372036854775807;
+}
+
+fn has_len_le(c: Compiler, a_id: long, b_id: long) -> bool {
+    save mut i: long in 0..33 = 0;
+    while i < c.len_le_cnt && i < 32 {
+        if c.len_le_a[i] == a_id && c.len_le_b[i] == b_id { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+fn push_len_le(c: mut Compiler, a_id: long, b_id: long) {
+    save n = c.len_le_cnt;
+    if n < 32 {
+        c.len_le_a[n] = a_id;
+        c.len_le_b[n] = b_id;
+        c.len_le_cnt = n + 1;
+    }
+}
+
+// Check bounds for indexing `arr[idx]`
+fn check_index_bounds(c: Compiler, arr: Ty, idx: Ty) {
+    if idx.kind != TyKind::Int { fail_at(c, "index must be an integer"); }
+    if idx.lo < 0 { fail_at(c, "cannot prove index is non-negative"); }
+    save below_len: bool = (idx.len_fact_kind == LenFactKind::Below && arr.len_fact_kind == LenFactKind::Is
+        && (idx.len_fact_id == arr.len_fact_id || has_len_le(c, idx.len_fact_id, arr.len_fact_id)));
+    if !below_len {
+        if idx.unbounded_u64 == 1 || i64_to_usize(idx.hi) >= arr.len_lo {
+            fail_at(c, "cannot prove index is within bounds (add a range or `if i < len(s)`)");
+        }
+    }
+    note(c, "bounds check removed: index proven in bounds");
+}
+
+
+// ===================== Function & Program Compilation =====================
+
+fn compile_all(c: mut Compiler) {
+    // 1. Emit _start
+    emit8(c, 0x49); emit8(c, 0x89); emit8(c, 0xE7); // mov r15, rsp
+    emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xE5); // mov rbp, rsp
+    save entry_frame_patch: long = emit_sub_rsp_imm32(c);
+
+    c.var_len = 0;
+    c.reg_count = 0;
+    c.len_le_cnt = 0;
+    c.next_slot = 0;
+    c.max_slot = 0;
+    c.has_sret = 0;
+    c.path_buf_off = 0;
+    c.min_argc = 0;
+    c.in_main = 1;
+    c.pos = 0;
+    while peek_kind(c) != 0 {
+        if eat(c, 11) || eat(c, 63) {
+            save _n: Tok = expect_ident(c);
+            skip_braced_block(c);
+        } else if eat(c, 10) {
+            while peek_kind(c) != 32 && peek_kind(c) != 0 {
+                save p = c.pos;
+                if p < 262143 { c.pos = p + 1; }
+            }
+            skip_braced_block(c);
+        } else if peek_kind(c) == 69 {
+            compile_test(c);
+        } else {
+            save _t: bool = compile_stmt(c);
+        }
+    }
+    if c.test_mode == 1 {
+        save done: long = ro_text(c, "all tests passed\n");
+        emit_write_ro(c, done, 17);
+    }
+    emit_mov_r64_imm(c, 7, 0);
+    emit_sys_exit(c);
+    save entry_frame: long = ((c.max_slot * 8 + 15) / 16) * 16;
+    patch32(c, entry_frame_patch, entry_frame as long);
+
+    // 2. Build & optimize HIR for all eligible functions (enables cross-function inlining & SROA!)
+    save mut hir: HirCtx = new_hir_ctx();
+    for hfi in 0..c.fn_len {
+        if hfi < 512 {
+            save _ok: bool = hir_try_build_fn(c, hir, hfi);
+        }
+    }
+    hir_report_coverage(c, hir);
+    hir_infer_effects(c, hir);
+    for hfi2 in 0..c.fn_len {
+        if hfi2 < 512 {
+            hir_optimize_fn(c, hir, hfi2);
+        }
+    }
+
+    // 3. Emit every function (via HIR->LIR when eligible, else direct emitter fallback)
+    save reg_map: [byte in 0..16; 6] = [7, 6, 2, 1, 8, 9];
+    save mut fi: long in 0..513 = 0;
+    while fi < c.fn_len && fi < 512 {
+        if lir_compile_fn(c, hir, fi) {
+            if fi < 512 { fi = fi + 1; }
+            continue;
+        }
+        c.fns[fi].code_off = c.code_len;
+        emit8(c, 0x55);
+        emit8(c, 0x48); emit8(c, 0x89); emit8(c, 0xE5);
+        save fpatch: long = emit_sub_rsp_imm32(c);
+        emit_fn_save_regs(c);
+
+        c.var_len = 0;
+        c.reg_count = 0;
+        c.len_le_cnt = 0;
+        c.next_slot = 4;
+        c.max_slot = 4;
+        c.has_sret = 0;
+        c.path_buf_off = 0;
+        c.min_argc = 0;
+        c.in_main = 0;
+        c.cur_ret_ty_id = c.fns[fi].ret_ty_id;
+        save btok: long = c.fns[fi].body_tok;
+
+        save pstart: long = c.fns[fi].param_start;
+        if pstart > 4096 { break; }
+        save pcnt: long = c.fns[fi].param_count;
+        save mut raw_i: long in 0..65 = 0;
+        save mut pi: long in 0..65 = 0;
+        while pi < pcnt && pi < 64 {
+            save p_idx: long = pstart + pi;
+            if p_idx >= 4096 { break; }
+            save mut pty: Ty = get_ty(c, c.params[p_idx].ty_id);
+            save mut s1: long = 0;
+            save mut s2: long = 0;
+            save mut vreg: byte in 0..16 = 0;
+            if pty.kind != TyKind::Slice {
+                vreg = alloc_callee_reg(c);
+            }
+            if vreg != 0 {
+                s1 = 100000 + c.var_len;
+                if raw_i < 6 {
+                    emit_mov_r64_r64(c, vreg, reg_map[raw_i]);
+                } else {
+                    emit_load_rbp_pos(c, vreg, 16 + (raw_i - 6) * 8);
+                }
+            } else {
+                s1 = alloc_slot(c);
+                if raw_i < 6 {
+                    emit_store_slot(c, s1, reg_map[raw_i]);
+                } else {
+                    emit_load_rbp_pos(c, 0, 16 + (raw_i - 6) * 8);
+                    emit_store_slot(c, s1, 0);
+                }
+            }
+            if raw_i < 64 { raw_i = raw_i + 1; }
+            if pty.kind == TyKind::Slice {
+                s2 = alloc_slot(c);
+                if raw_i < 6 {
+                    emit_store_slot(c, s2, reg_map[raw_i]);
+                } else {
+                    emit_load_rbp_pos(c, 0, 16 + (raw_i - 6) * 8);
+                    emit_store_slot(c, s2, 0);
+                }
+                if raw_i < 64 { raw_i = raw_i + 1; }
+                pty.len_fact_kind = LenFactKind::Is;
+                pty.len_fact_id = s2;
+            }
+            save p_vi = c.var_len;
+            push_var(c, c.params[p_idx].name_start, c.params[p_idx].name_len, s1, s2, 0, vreg, pty, pty);
+            if pty.is_owned == 1 && p_vi < 512 {
+                c.vars[p_vi].owned = 1;
+            }
+            pi = pi + 1;
+        }
+
+        save rty: Ty = get_ty(c, c.cur_ret_ty_id);
+        if is_byref_ty(rty) {
+            save ss: long = alloc_slot(c);
+            if raw_i < 6 {
+                emit_store_slot(c, ss, reg_map[raw_i]);
+            } else {
+                emit_load_rbp_pos(c, 0, 16 + (raw_i - 6) * 8);
+                emit_store_slot(c, ss, 0);
+            }
+            c.has_sret = 1;
+            if ss <= 65536 { c.sret_slot = ss; }
+            save rsz: long = rty.elem_size;
+            if rsz <= 65536 { c.sret_size = rsz; }
+        }
+
+        if btok <= 262144 { c.pos = btok; }
+        if fi < 512 { apply_fn_requires(c, fi); }
+        save ended: bool = compile_block(c);
+        if !ended && rty.kind != TyKind::Void {
+            fail_at(c, "non-void function must end with `ret`");
+        }
+        emit_fn_restore_regs(c);
+        emit8(c, 0xC9);
+        emit8(c, 0xC3);
+
+        save frame: long = ((c.max_slot * 8 + 15) / 16) * 16;
+        patch32(c, fpatch, frame as long);
+        if fi < 512 { fi = fi + 1; }
+    }
+
+    // 3. Resolve all call & rodata fixups
+    save mut xi: long in 0..65537 = 0;
+    while xi < c.fixup_len && xi < 65536 {
+        save fkind: FixupKind = c.fixups[xi].kind;
+        save fpos: long = c.fixups[xi].pos;
+        save ftarget: long = c.fixups[xi].target;
+        match fkind {
+            FixupKind::FnCall => {
+                if ftarget < 512 {
+                    patch_jmp(c, fpos, c.fns[ftarget].code_off);
+                }
+            }
+            FixupKind::Rodata => {
+                if ftarget <= 65536 {
+                    patch_jmp(c, fpos, c.code_len + ftarget);
+                }
+            }
+        }
+        xi = xi + 1;
+    }
+}

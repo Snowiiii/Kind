@@ -1,4 +1,2 @@
-nasm -felf64 test.asm
-ld test.o -o test
-./test
+cargo run -q -- test.kd -o test && ./test
 echo $?

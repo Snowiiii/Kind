@@ -1,0 +1,1069 @@
+// ===================== Tier 1: Structured Proof IR (HIR) =====================
+// Preserves high-level structure (For, If, StructLit, Field, Call) with full
+// Kind proven types (lo, hi, nonzero, wrap) on every node for whole-function
+// optimization (inlining, SROA, constant/range folding, dead-code elimination).
+
+enum HOp {
+    Nop,
+    ConstInt,
+    Param,
+    VarRead,
+    BinOp,
+    Cmp,
+    LogicAnd,
+    LogicOr,
+    Unary,
+    Call,
+    StructLit,
+    Field,
+    IndexLoad,
+    Len,
+    Save,
+    Assign,
+    FieldStore,
+    IndexStore,
+    ExprStmt,
+    If,
+    For,
+    While,
+    Break,
+    Continue,
+    Ret,
+    Seq,
+}
+
+struct HNode {
+    op: HOp,
+    op_code: byte,
+    ty_id: long in 0..65536,
+    a: long,
+    b: long,
+    c: long,
+    d: long,
+    imm: signed long,
+}
+
+struct HirFn {
+    valid: byte,
+    root: long in 0..16384,
+    param_count: long in 0..7,
+    var_count: long in 0..65,
+    node_count: long,
+    has_calls: byte,
+    has_loops: byte,
+    node_start: long,
+    writes_mem: byte, // contains a field/index store (conservative)
+    pure: byte,       // inferred: no memory writes and only pure callees
+    fail_reason: byte, // why HIR lowering was skipped (see hir_fail_name), 0 = lowered
+    fail_line: long,
+}
+
+struct HirVar {
+    name_start: long,
+    name_len: long,
+    mutable: byte,
+    decl_ty_id: long in 0..65536,
+    cur_ty_id: long in 0..65536,
+}
+
+struct HirCtx {
+    nodes: mut [HNode; 16384..16385],
+    node_len: long in 0..16385,
+    lists: mut [long; 16384..16385],
+    list_len: long in 0..16385,
+    fns: mut [HirFn; 512..513],
+    vars: mut [HirVar; 64..65],
+    var_len: long in 0..65,
+    cur_ret_ty_id: long in 0..65536,
+    aborted: byte,
+    fn_has_calls: byte,
+    fn_has_loops: byte,
+    fn_writes_mem: byte,
+}
+
+fn new_hir_ctx() -> HirCtx {
+    save mut h: HirCtx = HirCtx {
+        nodes: alloc(HNode, 16384),
+        node_len: 1, // node 0 = Nop / null
+        lists: alloc(long, 16384),
+        list_len: 0,
+        fns: alloc(HirFn, 512),
+        vars: alloc(HirVar, 64),
+        var_len: 0,
+        cur_ret_ty_id: 0,
+        aborted: 0,
+        fn_has_calls: 0,
+        fn_has_loops: 0,
+        fn_writes_mem: 0,
+    };
+    ret h;
+}
+
+fn hir_node(h: mut HirCtx, op: HOp, op_code: byte, ty_id: long in 0..65536, a: long, b: long, c_arg: long, d: long, imm: signed long) -> long in 0..16384 {
+    save id = h.node_len;
+    if id < 16384 {
+        if op == HOp::IndexStore || op == HOp::FieldStore { h.fn_writes_mem = 1; }
+        h.nodes[id] = HNode { op: op, op_code: op_code, ty_id: ty_id, a: a, b: b, c: c_arg, d: d, imm: imm };
+        h.node_len = id + 1;
+        ret id;
+    }
+    h.aborted = 1;
+    ret 0;
+}
+
+fn hir_push_list(h: mut HirCtx, nid: long) {
+    save p = h.list_len;
+    if p < 16384 {
+        h.lists[p] = nid;
+        h.list_len = p + 1;
+    } else {
+        h.aborted = 1;
+    }
+}
+
+fn hir_find_var(c: Compiler, h: HirCtx, start: long, slen: long) -> long in 0..65 {
+    save mut i: long in 0..65 = h.var_len;
+    while i > 0 {
+        i = i - 1;
+        if span_eq(c.src, h.vars[i].name_start, h.vars[i].name_len, start, slen) {
+            ret i;
+        }
+    }
+    ret 64;
+}
+
+fn hir_push_var(h: mut HirCtx, start: long, slen: long, mut_f: byte, decl_id: long in 0..65536, cur_id: long in 0..65536) -> long in 0..64 {
+    save vi = h.var_len;
+    if vi < 64 {
+        h.vars[vi] = HirVar { name_start: start, name_len: slen, mutable: mut_f, decl_ty_id: decl_id, cur_ty_id: cur_id };
+        h.var_len = vi + 1;
+        ret vi;
+    }
+    h.aborted = 1;
+    ret 0;
+}
+
+fn hir_is_scalar_ty(t: Ty) -> bool {
+    ret t.kind == TyKind::Int || t.kind == TyKind::Bool || (t.kind == TyKind::Enum && t.bits == 8);
+}
+
+fn hir_is_supported_struct(c: Compiler, sid: long) -> bool {
+    if sid >= 256 { ret false; }
+    save fstart: long = c.structs[sid].field_start;
+    save fcnt: long = c.structs[sid].field_count;
+    if fstart >= 2048 || fcnt == 0 || fcnt > 8 { ret false; }
+    for i in 0..fcnt {
+        if i < 8 {
+            save fi: long = fstart + i;
+            if fi >= 2048 { ret false; }
+            save ft: Ty = get_ty(c, c.fields[fi].ty_id);
+            if !hir_is_scalar_ty(ft) { ret false; }
+        }
+    }
+    ret true;
+}
+
+// ===================== HIR Expression Builder =====================
+
+fn hir_build_expr(c: mut Compiler, h: mut HirCtx) -> long in 0..16384 {
+    if h.aborted == 1 { ret 0; }
+    ret hir_build_or(c, h);
+}
+
+fn hir_build_or(c: mut Compiler, h: mut HirCtx) -> long in 0..16384 {
+    save mut lhs: long in 0..16384 = hir_build_and(c, h);
+    while eat(c, 61) && h.aborted == 0 {
+        save rhs: long in 0..16384 = hir_build_and(c, h);
+        if h.aborted == 1 { ret 0; }
+        if get_ty(c, h.nodes[lhs].ty_id).kind != TyKind::Bool || get_ty(c, h.nodes[rhs].ty_id).kind != TyKind::Bool {
+            h.aborted = 1; ret 0;
+        }
+        lhs = hir_node(h, HOp::LogicOr, 61, intern_ty(c, bool_ty()), lhs, rhs, 0, 0, 0);
+    }
+    ret lhs;
+}
+
+fn hir_build_and(c: mut Compiler, h: mut HirCtx) -> long in 0..16384 {
+    save mut lhs: long in 0..16384 = hir_build_cmp(c, h);
+    while eat(c, 60) && h.aborted == 0 {
+        save rhs: long in 0..16384 = hir_build_cmp(c, h);
+        if h.aborted == 1 { ret 0; }
+        if get_ty(c, h.nodes[lhs].ty_id).kind != TyKind::Bool || get_ty(c, h.nodes[rhs].ty_id).kind != TyKind::Bool {
+            h.aborted = 1; ret 0;
+        }
+        lhs = hir_node(h, HOp::LogicAnd, 60, intern_ty(c, bool_ty()), lhs, rhs, 0, 0, 0);
+    }
+    ret lhs;
+}
+
+fn hir_build_cmp(c: mut Compiler, h: mut HirCtx) -> long in 0..16384 {
+    save lhs: long in 0..16384 = hir_build_bitor(c, h);
+    if h.aborted == 1 { ret 0; }
+    save k: byte = peek_kind(c);
+    if k >= 43 && k <= 48 {
+        save _e: bool = eat(c, k);
+        save rhs: long in 0..16384 = hir_build_bitor(c, h);
+        if h.aborted == 1 { ret 0; }
+        save lt: Ty = get_ty(c, h.nodes[lhs].ty_id);
+        save rt: Ty = get_ty(c, h.nodes[rhs].ty_id);
+        if lt.kind != rt.kind || !hir_is_scalar_ty(lt) { h.aborted = 1; ret 0; }
+        save btid = intern_ty(c, bool_ty());
+        ret hir_node(h, HOp::Cmp, k, btid, lhs, rhs, 0, 0, 0);
+    }
+    ret lhs;
+}
+
+fn hir_build_bitor(c: mut Compiler, h: mut HirCtx) -> long in 0..16384 {
+    save mut lhs: long in 0..16384 = hir_build_bitxor(c, h);
+    while eat(c, 55) && h.aborted == 0 {
+        save rhs: long in 0..16384 = hir_build_bitxor(c, h);
+        if h.aborted == 1 { ret 0; }
+        save lt: Ty = get_ty(c, h.nodes[lhs].ty_id);
+        save rt: Ty = get_ty(c, h.nodes[rhs].ty_id);
+        if lt.kind != TyKind::Int || rt.kind != TyKind::Int || lt.lo < 0 || rt.lo < 0 { h.aborted = 1; ret 0; }
+        save res: Ty = check_int_binop(c, 55, lt, rt);
+        lhs = hir_node(h, HOp::BinOp, 55, intern_ty(c, res), lhs, rhs, 0, 0, 0);
+    }
+    ret lhs;
+}
+
+fn hir_build_bitxor(c: mut Compiler, h: mut HirCtx) -> long in 0..16384 {
+    save mut lhs: long in 0..16384 = hir_build_bitand(c, h);
+    while eat(c, 56) && h.aborted == 0 {
+        save rhs: long in 0..16384 = hir_build_bitand(c, h);
+        if h.aborted == 1 { ret 0; }
+        save lt: Ty = get_ty(c, h.nodes[lhs].ty_id);
+        save rt: Ty = get_ty(c, h.nodes[rhs].ty_id);
+        if lt.kind != TyKind::Int || rt.kind != TyKind::Int || lt.lo < 0 || rt.lo < 0 { h.aborted = 1; ret 0; }
+        save res: Ty = check_int_binop(c, 56, lt, rt);
+        lhs = hir_node(h, HOp::BinOp, 56, intern_ty(c, res), lhs, rhs, 0, 0, 0);
+    }
+    ret lhs;
+}
+
+fn hir_build_bitand(c: mut Compiler, h: mut HirCtx) -> long in 0..16384 {
+    save mut lhs: long in 0..16384 = hir_build_shift(c, h);
+    while eat(c, 54) && h.aborted == 0 {
+        save rhs: long in 0..16384 = hir_build_shift(c, h);
+        if h.aborted == 1 { ret 0; }
+        save lt: Ty = get_ty(c, h.nodes[lhs].ty_id);
+        save rt: Ty = get_ty(c, h.nodes[rhs].ty_id);
+        if lt.kind != TyKind::Int || rt.kind != TyKind::Int || lt.lo < 0 || rt.lo < 0 { h.aborted = 1; ret 0; }
+        save res: Ty = check_int_binop(c, 54, lt, rt);
+        lhs = hir_node(h, HOp::BinOp, 54, intern_ty(c, res), lhs, rhs, 0, 0, 0);
+    }
+    ret lhs;
+}
+
+fn hir_build_shift(c: mut Compiler, h: mut HirCtx) -> long in 0..16384 {
+    save mut lhs: long in 0..16384 = hir_build_arith(c, h);
+    while (peek_kind(c) == 58 || peek_kind(c) == 59) && h.aborted == 0 {
+        save op: byte = peek_kind(c);
+        save _e: bool = eat(c, op);
+        save rhs: long in 0..16384 = hir_build_arith(c, h);
+        if h.aborted == 1 { ret 0; }
+        save lt: Ty = get_ty(c, h.nodes[lhs].ty_id);
+        save rt: Ty = get_ty(c, h.nodes[rhs].ty_id);
+        if lt.kind != TyKind::Int || rt.kind != TyKind::Int { h.aborted = 1; ret 0; }
+        if lt.lo < 0 || rt.lo < 0 || rt.unbounded_u64 == 1 || rt.hi >= (lt.bits as signed long) { h.aborted = 1; ret 0; }
+        save res: Ty = check_int_binop(c, op, lt, rt);
+        lhs = hir_node(h, HOp::BinOp, op, intern_ty(c, res), lhs, rhs, 0, 0, 0);
+    }
+    ret lhs;
+}
+
+fn hir_build_arith(c: mut Compiler, h: mut HirCtx) -> long in 0..16384 {
+    save mut lhs: long in 0..16384 = hir_build_product(c, h);
+    while (peek_kind(c) == 49 || peek_kind(c) == 50) && h.aborted == 0 {
+        save op: byte = peek_kind(c);
+        save _e: bool = eat(c, op);
+        save rhs: long in 0..16384 = hir_build_product(c, h);
+        if h.aborted == 1 { ret 0; }
+        save lt: Ty = get_ty(c, h.nodes[lhs].ty_id);
+        save rt: Ty = get_ty(c, h.nodes[rhs].ty_id);
+        if lt.kind != TyKind::Int || rt.kind != TyKind::Int { h.aborted = 1; ret 0; }
+        if lt.is_wrap == 1 || rt.is_wrap == 1 || lt.unbounded_u64 == 1 || rt.unbounded_u64 == 1 { h.aborted = 1; ret 0; }
+        if lt.lo < -4000000000000000000 || lt.hi > 4000000000000000000 || rt.lo < -4000000000000000000 || rt.hi > 4000000000000000000 { h.aborted = 1; ret 0; }
+        save res: Ty = check_int_binop(c, op, lt, rt);
+        lhs = hir_node(h, HOp::BinOp, op, intern_ty(c, res), lhs, rhs, 0, 0, 0);
+    }
+    ret lhs;
+}
+
+fn hir_build_product(c: mut Compiler, h: mut HirCtx) -> long in 0..16384 {
+    save mut lhs: long in 0..16384 = hir_build_cast(c, h);
+    while (peek_kind(c) == 51 || peek_kind(c) == 52 || peek_kind(c) == 53) && h.aborted == 0 {
+        save op: byte = peek_kind(c);
+        save _e: bool = eat(c, op);
+        save rhs: long in 0..16384 = hir_build_cast(c, h);
+        if h.aborted == 1 { ret 0; }
+        save lt: Ty = get_ty(c, h.nodes[lhs].ty_id);
+        save rt: Ty = get_ty(c, h.nodes[rhs].ty_id);
+        if lt.kind != TyKind::Int || rt.kind != TyKind::Int { h.aborted = 1; ret 0; }
+        if lt.is_wrap == 1 || rt.is_wrap == 1 || lt.unbounded_u64 == 1 || rt.unbounded_u64 == 1 { h.aborted = 1; ret 0; }
+        if op == 51 && (lt.lo < -2000000000 || lt.hi > 2000000000 || rt.lo < -2000000000 || rt.hi > 2000000000) { h.aborted = 1; ret 0; }
+        if (op == 52 || op == 53) && rt.is_nonzero == 0 { h.aborted = 1; ret 0; }
+        save res: Ty = check_int_binop(c, op, lt, rt);
+        lhs = hir_node(h, HOp::BinOp, op, intern_ty(c, res), lhs, rhs, 0, 0, 0);
+    }
+    ret lhs;
+}
+
+fn hir_fits_int(from: Ty, to: Ty) -> bool {
+    if to.kind != TyKind::Int || from.kind != TyKind::Int { ret false; }
+    if to.is_nonzero == 1 && from.is_nonzero == 0 { ret false; }
+    if from.lo < to.lo { ret false; }
+    if to.unbounded_u64 == 0 && (from.unbounded_u64 == 1 || from.hi > to.hi) { ret false; }
+    ret true;
+}
+
+fn hir_build_cast(c: mut Compiler, h: mut HirCtx) -> long in 0..16384 {
+    save mut n: long in 0..16384 = hir_build_unary(c, h);
+    while eat(c, 24) && h.aborted == 0 {
+        save target: Ty = parse_type(c);
+        save cur: Ty = get_ty(c, h.nodes[n].ty_id);
+        if !hir_fits_int(cur, target) { h.aborted = 1; ret 0; }
+        save mut res: Ty = target;
+        res.lo = cur.lo; res.hi = cur.hi; res.unbounded_u64 = cur.unbounded_u64; res.is_nonzero = cur.is_nonzero; res.is_lit = 0;
+        h.nodes[n].ty_id = intern_ty(c, res);
+    }
+    ret n;
+}
+
+fn hir_build_unary(c: mut Compiler, h: mut HirCtx) -> long in 0..16384 {
+    if eat(c, 50) { // -
+        save sub: long in 0..16384 = hir_build_unary(c, h);
+        if h.aborted == 1 { ret 0; }
+        save mut t: Ty = get_ty(c, h.nodes[sub].ty_id);
+        if t.kind != TyKind::Int || t.unbounded_u64 == 1 { h.aborted = 1; ret 0; }
+        save old_lo: signed long = t.lo;
+        save old_hi: signed long = t.hi;
+        if old_lo > -9223372036854775807 && old_hi > -9223372036854775807 {
+            t.lo = -old_hi; t.hi = -old_lo;
+        }
+        t.signed = 1;
+        ret hir_node(h, HOp::Unary, 50, intern_ty(c, t), sub, 0, 0, 0, 0);
+    }
+    if eat(c, 62) { // !
+        save sub: long in 0..16384 = hir_build_unary(c, h);
+        if h.aborted == 1 { ret 0; }
+        save t: Ty = get_ty(c, h.nodes[sub].ty_id);
+        if t.kind != TyKind::Bool { h.aborted = 1; ret 0; }
+        ret hir_node(h, HOp::Unary, 62, intern_ty(c, bool_ty()), sub, 0, 0, 0, 0);
+    }
+    if eat(c, 57) { // ~
+        save sub: long in 0..16384 = hir_build_unary(c, h);
+        if h.aborted == 1 { ret 0; }
+        save t: Ty = get_ty(c, h.nodes[sub].ty_id);
+        if t.kind != TyKind::Int || t.lo < 0 { h.aborted = 1; ret 0; }
+        save res: Ty = int_ty(0, t.bits);
+        ret hir_node(h, HOp::Unary, 57, intern_ty(c, res), sub, t.bits as long, 0, 0, 0);
+    }
+    ret hir_build_postfix(c, h);
+}
+
+fn hir_build_postfix(c: mut Compiler, h: mut HirCtx) -> long in 0..16384 {
+    save mut n: long in 0..16384 = hir_build_primary(c, h);
+    while (peek_kind(c) == 39 || peek_kind(c) == 34) && h.aborted == 0 {
+        if eat(c, 34) { // [idx]
+            if peek_kind(c) == 40 { h.aborted = 1; ret 0; } // [..end] sub-slice fallback
+            save idx_n: long in 0..16384 = hir_build_expr(c, h);
+            if h.aborted == 1 || peek_kind(c) == 40 || !eat(c, 35) { h.aborted = 1; ret 0; }
+            save t: Ty = get_ty(c, h.nodes[n].ty_id);
+            save it: Ty = get_ty(c, h.nodes[idx_n].ty_id);
+            if (t.kind != TyKind::Slice && t.kind != TyKind::Array) || it.kind != TyKind::Int || it.lo < 0 {
+                h.aborted = 1; ret 0;
+            }
+            save below_len: bool = (it.len_fact_kind == LenFactKind::Below && t.len_fact_kind == LenFactKind::Is && it.len_fact_id == t.len_fact_id);
+            if !below_len && (it.unbounded_u64 == 1 || i64_to_usize(it.hi) >= t.len_lo) {
+                h.aborted = 1; ret 0;
+            }
+            save etid: long = t.elem_ty_id;
+            if etid >= 65536 { h.aborted = 1; ret 0; }
+            save mut elem: Ty = get_ty(c, etid);
+            save esz: long = t.elem_size;
+            if hir_is_scalar_ty(elem) && esz <= 8 && (esz == 1 || esz == 2 || esz == 4 || esz == 8) {
+                if t.is_text == TextKind::Ascii { elem.hi = 127; }
+                n = hir_node(h, HOp::IndexLoad, esz as byte, intern_ty(c, elem), n, idx_n, elem.signed as long, 0, 0);
+            } else if elem.kind == TyKind::Struct && esz > 0 && esz < 65536 {
+                elem.mutable = t.mutable;
+                n = hir_node(h, HOp::IndexLoad, 0, intern_ty(c, elem), n, idx_n, esz, 0, 0);
+            } else {
+                h.aborted = 1; ret 0;
+            }
+        }
+        if eat(c, 39) { // .field
+            save fname: Tok = expect_ident(c);
+            save t: Ty = get_ty(c, h.nodes[n].ty_id);
+            save sid: long = t.struct_id;
+            if t.kind != TyKind::Struct || sid >= 256 { h.aborted = 1; ret 0; }
+            save fi: long = find_field(c, sid, fname.start, fname.len);
+            if fi >= 2048 { h.aborted = 1; ret 0; }
+            save fstart: long = c.structs[sid].field_start;
+            save fidx: long = sub_u(fi, fstart);
+            save foff: long in 0..65536 = c.fields[fi].offset;
+            save ftid: long in 0..65536 = c.fields[fi].ty_id;
+            save ft: Ty = get_ty(c, ftid);
+            if !hir_is_scalar_ty(ft) && ft.kind != TyKind::Struct && ft.kind != TyKind::Slice { h.aborted = 1; ret 0; }
+            n = hir_node(h, HOp::Field, 0, ftid, n, fidx, foff, 0, 0);
+        }
+    }
+    ret n;
+}
+
+fn hir_build_primary(c: mut Compiler, h: mut HirCtx) -> long in 0..16384 {
+    if h.aborted == 1 { ret 0; }
+    save t: Tok = peek_tok(c);
+    if t.kind == 2 { // INT
+        save _e: bool = eat(c, 2);
+        save tv: long = t.val;
+        if tv > 9223372036854775807 { h.aborted = 1; ret 0; }
+        save it: Ty = int_lit_ty(tv);
+        ret hir_node(h, HOp::ConstInt, 0, intern_ty(c, it), 0, 0, 0, 0, tv as signed long);
+    }
+    if t.kind == 21 || t.kind == 22 { // true / false
+        save _e: bool = eat(c, t.kind);
+        save mut bt: Ty = bool_ty();
+        bt.is_lit = 1;
+        save mut bv: signed long = 0;
+        if t.val == 1 { bv = 1; }
+        bt.lo = bv; bt.hi = bv;
+        ret hir_node(h, HOp::ConstInt, 0, intern_ty(c, bt), 0, 0, 0, 0, bv);
+    }
+    if eat(c, 30) { // (expr)
+        save inner: long in 0..16384 = hir_build_expr(c, h);
+        if h.aborted == 1 || !eat(c, 31) { h.aborted = 1; ret 0; }
+        ret inner;
+    }
+    if t.kind == 1 {
+        save _e: bool = eat(c, 1);
+        if eat(c, 30) { // call
+            if is_builtin(c.src, t.start, t.len) {
+                if span_eq_str(c.src, t.start, t.len, "len") && peek_kind(c) == 1 && peek_kind_at(c, 1) == 31 {
+                    save vtok: Tok = expect_ident(c);
+                    save _rp: bool = eat(c, 31);
+                    save vi = hir_find_var(c, h, vtok.start, vtok.len);
+                    if vi >= 64 { h.aborted = 1; ret 0; }
+                    save vt: Ty = get_ty(c, h.vars[vi].cur_ty_id);
+                    if vt.kind != TyKind::Slice && vt.kind != TyKind::Array { h.aborted = 1; ret 0; }
+                    save mut res: Ty = int_ty(0, 64);
+                    res.lo = usize_to_i64(vt.len_lo);
+                    res.hi = usize_to_i64(vt.len_hi);
+                    res.unbounded_u64 = 0;
+                    if res.lo > 0 { res.is_nonzero = 1; }
+                    if vt.len_fact_kind == LenFactKind::Is {
+                        res.len_fact_kind = LenFactKind::Is;
+                        res.len_fact_id = vt.len_fact_id;
+                    }
+                    save vlo: long = vt.len_lo;
+                    if vlo == vt.len_hi && vlo <= 9223372036854775807 {
+                        ret hir_node(h, HOp::ConstInt, 0, intern_ty(c, res), 0, 0, 0, 0, vlo as signed long);
+                    }
+                    ret hir_node(h, HOp::Len, 0, intern_ty(c, res), vi, 0, 0, 0, 0);
+                }
+                h.aborted = 1; ret 0;
+            }
+            save fid: long = find_fn(c, t.start, t.len);
+            if fid >= 512 { h.aborted = 1; ret 0; }
+            if c.fns[fid].req_count > 0 { h.aborted = 1; ret 0; }
+            save rty: Ty = get_ty(c, c.fns[fid].ret_ty_id);
+            if !hir_is_scalar_ty(rty) && rty.kind != TyKind::Void { h.aborted = 1; ret 0; }
+            save pstart: long = c.fns[fid].param_start;
+            save pcnt: long = c.fns[fid].param_count;
+            if pcnt > 6 || pstart >= 4096 { h.aborted = 1; ret 0; }
+            save mut arg_ids: [long; 6] = [0, 0, 0, 0, 0, 0];
+            save mut pi: long in 0..7 = 0;
+            save mut raw_cnt: long in 0..15 = 0;
+            while peek_kind(c) != 31 && peek_kind(c) != 0 && h.aborted == 0 {
+                if pi >= pcnt || pi >= 6 { h.aborted = 1; ret 0; }
+                save p_idx: long = pstart + pi;
+                if p_idx >= 4096 { h.aborted = 1; ret 0; }
+                save pty: Ty = get_ty(c, c.params[p_idx].ty_id);
+                if !hir_is_scalar_ty(pty) && pty.kind != TyKind::Struct && pty.kind != TyKind::Slice {
+                    h.aborted = 1; ret 0;
+                }
+                if pty.kind == TyKind::Slice {
+                    if raw_cnt > 4 { h.aborted = 1; ret 0; }
+                    raw_cnt = raw_cnt + 2;
+                } else {
+                    if raw_cnt > 5 { h.aborted = 1; ret 0; }
+                    raw_cnt = raw_cnt + 1;
+                }
+                save an: long in 0..16384 = hir_build_expr(c, h);
+                if h.aborted == 1 { ret 0; }
+                save aty: Ty = get_ty(c, h.nodes[an].ty_id);
+                if pty.kind == TyKind::Int && !hir_fits_int(aty, pty) { h.aborted = 1; ret 0; }
+                if (pty.kind == TyKind::Struct || pty.kind == TyKind::Slice) && pty.mutable == 1 && aty.mutable == 0 { h.aborted = 1; ret 0; }
+                if (pty.kind == TyKind::Struct || pty.kind == TyKind::Slice) && pty.mutable == 1 && pty.is_alias == 0 && aty.is_alias == 1 { h.aborted = 1; ret 0; }
+                if pty.kind == TyKind::Slice {
+                    if aty.kind != TyKind::Slice || aty.len_lo < pty.len_lo || aty.len_hi > pty.len_hi || pty.is_owned == 1 { h.aborted = 1; ret 0; }
+                    if h.nodes[an].op != HOp::VarRead { h.aborted = 1; ret 0; }
+                }
+                // Conservative noalias guard: if two ref args come from same var & one is exclusive mut, abort to full checker
+                if (pty.kind == TyKind::Struct || pty.kind == TyKind::Slice) && h.nodes[an].op == HOp::VarRead {
+                    for prev in 0..pi {
+                        if prev < 6 {
+                            save pan: long = arg_ids[prev];
+                            if pan < 16384 && h.nodes[pan].op == HOp::VarRead && h.nodes[pan].a == h.nodes[an].a {
+                                save pp_idx: long = pstart + prev;
+                                if pp_idx < 4096 {
+                                    save ppty: Ty = get_ty(c, c.params[pp_idx].ty_id);
+                                    if (pty.mutable == 1 && pty.is_alias == 0) || ((ppty.kind == TyKind::Struct || ppty.kind == TyKind::Slice) && ppty.mutable == 1 && ppty.is_alias == 0) {
+                                        h.aborted = 1; ret 0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                check_assignable(c, aty, pty);
+                if pi < 6 { arg_ids[pi] = an; pi = pi + 1; }
+                if !eat(c, 37) { break; }
+            }
+            if h.aborted == 1 || pi != pcnt || !eat(c, 31) { h.aborted = 1; ret 0; }
+            save lstart = h.list_len;
+            for ai in 0..pi {
+                if ai < 6 { hir_push_list(h, arg_ids[ai]); }
+            }
+            h.fn_has_calls = 1;
+            ret hir_node(h, HOp::Call, 0, c.fns[fid].ret_ty_id, fid, lstart, pi, 0, 0);
+        }
+        // Struct literal: Name { f: expr, ... }
+        if peek_kind(c) == 32 && peek_kind_at(c, 1) == 1 && peek_kind_at(c, 2) == 38 {
+            save sid: long = find_struct(c, t.start, t.len);
+            if sid >= 256 || !hir_is_supported_struct(c, sid) { h.aborted = 1; ret 0; }
+            save fstart: long = c.structs[sid].field_start;
+            save fcnt: long = c.structs[sid].field_count;
+            save mut fvals: [long; 8] = [0, 0, 0, 0, 0, 0, 0, 0];
+            save mut seen: long in 0..9 = 0;
+            if !eat(c, 32) { h.aborted = 1; ret 0; }
+            while peek_kind(c) != 33 && peek_kind(c) != 0 && h.aborted == 0 {
+                if peek_kind(c) != 1 { h.aborted = 1; ret 0; }
+                save fname: Tok = expect_ident(c);
+                if !eat(c, 38) { h.aborted = 1; ret 0; }
+                save fi: long = find_field(c, sid, fname.start, fname.len);
+                if fi >= 2048 { h.aborted = 1; ret 0; }
+                save fidx: long = sub_u(fi, fstart);
+                if fidx >= 8 { h.aborted = 1; ret 0; }
+                save fty: Ty = get_ty(c, c.fields[fi].ty_id);
+                save vn: long in 0..16384 = hir_build_expr(c, h);
+                if h.aborted == 1 { ret 0; }
+                check_assignable(c, get_ty(c, h.nodes[vn].ty_id), fty);
+                fvals[fidx] = vn;
+                if seen < 8 { seen = seen + 1; }
+                if !eat(c, 37) { break; }
+            }
+            if h.aborted == 1 || seen != fcnt || !eat(c, 33) { h.aborted = 1; ret 0; }
+            save lstart = h.list_len;
+            for fi2 in 0..fcnt {
+                if fi2 < 8 { hir_push_list(h, fvals[fi2]); }
+            }
+            save mut st: Ty = empty_ty();
+            st.kind = TyKind::Struct; st.bits = 64; st.struct_id = sid; st.elem_size = c.structs[sid].size; st.is_stack = 1;
+            ret hir_node(h, HOp::StructLit, 0, intern_ty(c, st), sid, lstart, fcnt, 0, 0);
+        }
+        if eat(c, 65) { // Unit Enum::Variant
+            save eid: long = find_enum(c, t.start, t.len);
+            if eid >= 128 || c.enums[eid].has_payload == 1 { h.aborted = 1; ret 0; }
+            if peek_kind(c) != 1 { h.aborted = 1; ret 0; }
+            save vname: Tok = expect_ident(c);
+            save vtag: long = find_variant(c, eid, vname.start, vname.len);
+            if vtag >= 256 { h.aborted = 1; ret 0; }
+            save mut et: Ty = empty_ty();
+            et.kind = TyKind::Enum; et.bits = 8; et.struct_id = eid; et.elem_size = 1;
+            ret hir_node(h, HOp::ConstInt, 0, intern_ty(c, et), 0, 0, 0, 0, vtag as signed long);
+        }
+        save vi = hir_find_var(c, h, t.start, t.len);
+        if vi >= 64 { h.aborted = 1; ret 0; }
+        ret hir_node(h, HOp::VarRead, 0, h.vars[vi].cur_ty_id, vi, 0, 0, 0, 0);
+    }
+    h.aborted = 1;
+    ret 0;
+}
+
+// ===================== HIR Statement & Function Builder =====================
+
+fn hir_build_block(c: mut Compiler, h: mut HirCtx) -> long in 0..16384 {
+    if h.aborted == 1 { ret 0; }
+    if !eat(c, 32) { h.aborted = 1; ret 0; }
+    save saved_vars = h.var_len;
+    save stmts: mut [long; 128..129] = alloc(long, 128);
+    save mut scnt: long in 0..129 = 0;
+    while peek_kind(c) != 33 && peek_kind(c) != 0 && h.aborted == 0 {
+        save sn: long in 0..16384 = hir_build_stmt(c, h);
+        if h.aborted == 1 { ret 0; }
+        if scnt < 128 {
+            stmts[scnt] = sn;
+            scnt = scnt + 1;
+        } else {
+            h.aborted = 1; ret 0;
+        }
+    }
+    if h.aborted == 1 || !eat(c, 33) { h.aborted = 1; ret 0; }
+    h.var_len = saved_vars;
+    save lstart = h.list_len;
+    for i in 0..scnt {
+        if i < 128 { hir_push_list(h, stmts[i]); }
+    }
+    ret hir_node(h, HOp::Seq, 0, 0, 0, lstart, scnt, 0, 0);
+}
+
+// True when control never falls out of the end of this statement (ret/break/continue on every path).
+fn hir_stmt_terminates(h: HirCtx, nid: long) -> bool {
+    if nid == 0 || nid >= 16384 { ret false; }
+    save nd: HNode = h.nodes[nid];
+    if nd.op == HOp::Ret || nd.op == HOp::Break || nd.op == HOp::Continue { ret true; }
+    if nd.op == HOp::Seq {
+        save cnt: long = nd.c;
+        save st: long = nd.b;
+        if cnt == 0 || cnt > 128 || st >= 16384 { ret false; }
+        save li: long = st + cnt - 1;
+        if li >= 16384 { ret false; }
+        ret hir_stmt_terminates(h, h.lists[li]);
+    }
+    if nd.op == HOp::If {
+        if nd.c == 0 { ret false; }
+        ret hir_stmt_terminates(h, nd.b) && hir_stmt_terminates(h, nd.c);
+    }
+    ret false;
+}
+
+fn hir_narrow_cond(c: mut Compiler, h: mut HirCtx, cn: long in 0..16384, invert: byte) {
+    if cn == 0 || h.aborted == 1 { ret; }
+    save nd: HNode = h.nodes[cn];
+    if nd.op == HOp::LogicAnd && invert == 0 {
+        save na: long = nd.a;
+        save nb: long = nd.b;
+        if na < 16384 { hir_narrow_cond(c, h, na, 0); }
+        if nb < 16384 { hir_narrow_cond(c, h, nb, 0); }
+        ret;
+    }
+    if nd.op == HOp::LogicOr && invert == 1 {
+        save oa: long = nd.a;
+        save ob: long = nd.b;
+        if oa < 16384 { hir_narrow_cond(c, h, oa, 1); }
+        if ob < 16384 { hir_narrow_cond(c, h, ob, 1); }
+        ret;
+    }
+    if nd.op == HOp::Cmp {
+        save na: long = nd.a;
+        save nb: long = nd.b;
+        if na < 16384 && nb < 16384 && h.nodes[na].op == HOp::VarRead {
+            save vi: long = h.nodes[na].a;
+            if vi < 64 {
+                save mut op: byte = nd.op_code;
+                if invert == 1 { op = cmp_negate(op); }
+                save mut t: Ty = get_ty(c, h.vars[vi].cur_ty_id);
+                save o: Ty = get_ty(c, h.nodes[nb].ty_id);
+                if t.kind == TyKind::Int && o.kind == TyKind::Int {
+                    save olo: signed long = o.lo;
+                    save ohi: signed long = o.hi;
+                    if op == 45 && o.unbounded_u64 == 0 && ohi > -9223372036854775807 { // <
+                        save nh: signed long = ohi - 1;
+                        if t.unbounded_u64 == 1 || nh < t.hi { t.hi = nh; t.unbounded_u64 = 0; }
+                    }
+                    if op == 45 && o.len_fact_kind == LenFactKind::Is { // x < len(s)
+                        t.len_fact_kind = LenFactKind::Below;
+                        t.len_fact_id = o.len_fact_id;
+                    }
+                    if op == 46 && o.len_fact_kind == LenFactKind::Is { // x <= len(s)
+                        t.len_fact_kind = LenFactKind::Le;
+                        t.len_fact_id = o.len_fact_id;
+                    }
+                    if op == 46 && o.unbounded_u64 == 0 { // <=
+                        if t.unbounded_u64 == 1 || ohi < t.hi { t.hi = ohi; t.unbounded_u64 = 0; }
+                    } else if op == 47 && olo < 9223372036854775807 { // >
+                        save nl: signed long = olo + 1;
+                        if nl > t.lo { t.lo = nl; }
+                    } else if op == 48 { // >=
+                        if olo > t.lo { t.lo = olo; }
+                    } else if op == 43 { // ==
+                        if olo > t.lo { t.lo = olo; }
+                        if o.unbounded_u64 == 0 && (t.unbounded_u64 == 1 || ohi < t.hi) { t.hi = ohi; t.unbounded_u64 = 0; }
+                    } else if op == 44 && o.unbounded_u64 == 0 && olo == 0 && ohi == 0 { // != 0
+                        t.is_nonzero = 1;
+                    }
+                    if t.lo > 0 || (t.unbounded_u64 == 0 && t.hi < 0) { t.is_nonzero = 1; }
+                    h.vars[vi].cur_ty_id = intern_ty(c, t);
+                }
+            }
+        }
+    }
+}
+
+fn hir_build_stmt(c: mut Compiler, h: mut HirCtx) -> long in 0..16384 {
+    if h.aborted == 1 { ret 0; }
+    save k: byte = peek_kind(c);
+    if k == 16 { // if
+        save _e: bool = eat(c, 16);
+        save cn: long in 0..16384 = hir_build_expr(c, h);
+        if h.aborted == 1 { ret 0; }
+        if get_ty(c, h.nodes[cn].ty_id).kind != TyKind::Bool { h.aborted = 1; ret 0; }
+        save snap: mut [long; 64..65] = alloc(long, 64);
+        for si in 0..64 { snap[si] = h.vars[si].cur_ty_id; }
+        hir_narrow_cond(c, h, cn, 0);
+        save tn: long in 0..16384 = hir_build_block(c, h);
+        for si2 in 0..64 {
+            save stid: long = snap[si2];
+            if stid < 65536 { h.vars[si2].cur_ty_id = stid; }
+        }
+        save mut en: long in 0..16384 = 0;
+        if eat(c, 17) {
+            hir_narrow_cond(c, h, cn, 1);
+            if peek_kind(c) == 16 {
+                en = hir_build_stmt(c, h);
+            } else {
+                en = hir_build_block(c, h);
+            }
+        }
+        // Restore immutable vars to pre-if snap, and widen mutable vars to decl_ty_id (they may have been assigned in either branch!)
+        for si3 in 0..64 {
+            if h.vars[si3].mutable == 1 {
+                h.vars[si3].cur_ty_id = h.vars[si3].decl_ty_id;
+            } else {
+                save stid: long = snap[si3];
+                if stid < 65536 { h.vars[si3].cur_ty_id = stid; }
+            }
+        }
+        if en == 0 && hir_stmt_terminates(h, tn) {
+            hir_narrow_cond(c, h, cn, 1);
+        }
+        ret hir_node(h, HOp::If, 0, 0, cn, tn, en, 0, 0);
+    }
+    if k == 68 { // for i in lo..hi [step k]
+        save _e: bool = eat(c, 68);
+        save vname: Tok = expect_ident(c);
+        if !eat(c, 23) { h.aborted = 1; ret 0; }
+        save lo_n: long in 0..16384 = hir_build_expr(c, h);
+        if h.aborted == 1 || !eat(c, 40) { h.aborted = 1; ret 0; }
+        save hi_n: long in 0..16384 = hir_build_expr(c, h);
+        if h.aborted == 1 { ret 0; }
+        save lo_t: Ty = get_ty(c, h.nodes[lo_n].ty_id);
+        save hi_t: Ty = get_ty(c, h.nodes[hi_n].ty_id);
+        if lo_t.kind != TyKind::Int || lo_t.lo < 0 || hi_t.kind != TyKind::Int || hi_t.lo < 0 { h.aborted = 1; ret 0; }
+        save mut step_v: signed long = 1;
+        if peek_kind(c) == 1 {
+            save st: Tok = peek_tok(c);
+            if span_eq_str(c.src, st.start, st.len, "step") {
+                save _es: bool = eat(c, 1);
+                save sv: Tok = peek_tok(c);
+                if sv.kind != 2 || sv.val == 0 || sv.val > 2147483647 { h.aborted = 1; ret 0; }
+                save _ev: bool = eat(c, 2);
+                save svv: long = sv.val;
+                if svv <= 2147483647 { step_v = svv as signed long; }
+            }
+        }
+        save mut ity: Ty = int_ty(0, 64);
+        ity.lo = lo_t.lo;
+        if hi_t.unbounded_u64 == 0 {
+            save hhi: signed long = hi_t.hi;
+            if hhi > 0 { ity.hi = hhi - 1; } else { ity.hi = 0; }
+            ity.unbounded_u64 = 0;
+        }
+        if hi_t.len_fact_kind == LenFactKind::Is {
+            ity.len_fact_kind = LenFactKind::Below;
+            ity.len_fact_id = hi_t.len_fact_id;
+        }
+        save saved_v = h.var_len;
+        save itid = intern_ty(c, ity);
+        save ivi = hir_push_var(h, vname.start, vname.len, 0, itid, itid);
+        // Reset mutable outer vars to declared types inside loop
+        for oi in 0..saved_v {
+            if oi < 64 && h.vars[oi].mutable == 1 {
+                h.vars[oi].cur_ty_id = h.vars[oi].decl_ty_id;
+            }
+        }
+        save body: long in 0..16384 = hir_build_block(c, h);
+        h.var_len = saved_v;
+        h.fn_has_loops = 1;
+        ret hir_node(h, HOp::For, 0, 0, ivi, lo_n, hi_n, body, step_v);
+    }
+    if k == 12 { // save
+        save _e: bool = eat(c, 12);
+        save mut is_mut: byte = 0;
+        if eat(c, 13) { is_mut = 1; }
+        save vname: Tok = expect_ident(c);
+        save mut has_ty: byte = 0;
+        save mut decl: Ty = empty_ty();
+        if eat(c, 38) {
+            decl = parse_type(c);
+            has_ty = 1;
+            if !hir_is_scalar_ty(decl) && !(decl.kind == TyKind::Struct && is_mut == 0 && hir_is_supported_struct(c, decl.struct_id)) {
+                h.aborted = 1; ret 0;
+            }
+        }
+        if !eat(c, 42) { h.aborted = 1; ret 0; }
+        save vn: long in 0..16384 = hir_build_expr(c, h);
+        if h.aborted == 1 || !eat(c, 36) { h.aborted = 1; ret 0; }
+        save val_ty: Ty = get_ty(c, h.nodes[vn].ty_id);
+        save mut final_ty: Ty = val_ty;
+        if has_ty == 1 {
+            if decl.kind == TyKind::Int && !hir_fits_int(val_ty, decl) { h.aborted = 1; ret 0; }
+            check_assignable(c, val_ty, decl);
+            final_ty = decl;
+        } else {
+            if !hir_is_scalar_ty(val_ty) && !(val_ty.kind == TyKind::Struct && is_mut == 0 && hir_is_supported_struct(c, val_ty.struct_id)) {
+                h.aborted = 1; ret 0;
+            }
+            if val_ty.is_lit == 1 && val_ty.kind == TyKind::Int {
+                final_ty.bits = 32;
+                if val_ty.lo < 0 { final_ty.signed = 1; } else { final_ty.signed = 0; }
+                final_ty.is_lit = 0;
+                if is_mut == 1 {
+                    final_ty.lo = base_int_lo(final_ty.signed, 32);
+                    final_ty.hi = base_int_hi(final_ty.signed, 32);
+                }
+            } else {
+                final_ty.is_lit = 0;
+            }
+        }
+        save mut cur_ty: Ty = final_ty;
+        if is_mut == 1 && final_ty.kind == TyKind::Int {
+            cur_ty.lo = val_ty.lo; cur_ty.hi = val_ty.hi; cur_ty.unbounded_u64 = val_ty.unbounded_u64; cur_ty.is_nonzero = val_ty.is_nonzero;
+        }
+        save vi = hir_push_var(h, vname.start, vname.len, is_mut, intern_ty(c, final_ty), intern_ty(c, cur_ty));
+        ret hir_node(h, HOp::Save, 0, intern_ty(c, final_ty), vi, vn, 0, 0, 0);
+    }
+    if k == 14 { // ret
+        save _e: bool = eat(c, 14);
+        save rty: Ty = get_ty(c, h.cur_ret_ty_id);
+        if eat(c, 36) {
+            if rty.kind != TyKind::Void { h.aborted = 1; ret 0; }
+            ret hir_node(h, HOp::Ret, 0, 0, 0, 0, 0, 0, 0);
+        }
+        save vn: long in 0..16384 = hir_build_expr(c, h);
+        if h.aborted == 1 || !eat(c, 36) { h.aborted = 1; ret 0; }
+        save vty: Ty = get_ty(c, h.nodes[vn].ty_id);
+        if rty.kind == TyKind::Int && !hir_fits_int(vty, rty) { h.aborted = 1; ret 0; }
+        check_assignable(c, vty, rty);
+        ret hir_node(h, HOp::Ret, 0, h.cur_ret_ty_id, vn, 0, 0, 0, 0);
+    }
+    if k == 18 { // while cond { body }
+        save _e: bool = eat(c, 18);
+        // Reset mutable vars to declared types before checking loop cond & body
+        for oi in 0..h.var_len {
+            if oi < 64 && h.vars[oi].mutable == 1 {
+                h.vars[oi].cur_ty_id = h.vars[oi].decl_ty_id;
+            }
+        }
+        save cn: long in 0..16384 = hir_build_expr(c, h);
+        if h.aborted == 1 { ret 0; }
+        if get_ty(c, h.nodes[cn].ty_id).kind != TyKind::Bool { h.aborted = 1; ret 0; }
+        hir_narrow_cond(c, h, cn, 0);
+        save body: long in 0..16384 = hir_build_block(c, h);
+        h.fn_has_loops = 1;
+        ret hir_node(h, HOp::While, 0, 0, cn, body, 0, 0, 0);
+    }
+    if k == 19 { // break;
+        save _e: bool = eat(c, 19);
+        if !eat(c, 36) { h.aborted = 1; ret 0; }
+        ret hir_node(h, HOp::Break, 0, 0, 0, 0, 0, 0, 0);
+    }
+    if k == 20 { // continue;
+        save _e: bool = eat(c, 20);
+        if !eat(c, 36) { h.aborted = 1; ret 0; }
+        ret hir_node(h, HOp::Continue, 0, 0, 0, 0, 0, 0, 0);
+    }
+    // Simple scalar assignment: `name = expr;`
+    if k == 1 && peek_kind_at(c, 1) == 42 {
+        save vname: Tok = expect_ident(c);
+        save _e: bool = eat(c, 42);
+        save vi = hir_find_var(c, h, vname.start, vname.len);
+        if vi >= 64 || h.vars[vi].mutable == 0 { h.aborted = 1; ret 0; }
+        save vn: long in 0..16384 = hir_build_expr(c, h);
+        if h.aborted == 1 || !eat(c, 36) { h.aborted = 1; ret 0; }
+        save decl: Ty = get_ty(c, h.vars[vi].decl_ty_id);
+        save rt: Ty = get_ty(c, h.nodes[vn].ty_id);
+        if decl.kind == TyKind::Int && !hir_fits_int(rt, decl) { h.aborted = 1; ret 0; }
+        check_assignable(c, rt, decl);
+        save mut flow: Ty = rt;
+        flow.bits = decl.bits; flow.signed = decl.signed; flow.is_lit = 0;
+        h.vars[vi].cur_ty_id = intern_ty(c, flow);
+        ret hir_node(h, HOp::Assign, 0, h.vars[vi].cur_ty_id, vi, vn, 0, 0, 0);
+    }
+    // Struct field store: `name.field = expr;`
+    if k == 1 && peek_kind_at(c, 1) == 39 && peek_kind_at(c, 2) == 1 && peek_kind_at(c, 3) == 42 {
+        save vname: Tok = expect_ident(c);
+        save _dot: bool = eat(c, 39);
+        save fname: Tok = expect_ident(c);
+        save _eq: bool = eat(c, 42);
+        save vi = hir_find_var(c, h, vname.start, vname.len);
+        if vi >= 64 { h.aborted = 1; ret 0; }
+        save vty: Ty = get_ty(c, h.vars[vi].decl_ty_id);
+        if vty.kind != TyKind::Struct || vty.mutable == 0 || vty.struct_id >= 256 { h.aborted = 1; ret 0; }
+        save fi: long = find_field(c, vty.struct_id, fname.start, fname.len);
+        if fi >= 2048 { h.aborted = 1; ret 0; }
+        save foff: long in 0..65536 = c.fields[fi].offset;
+        save fty: Ty = get_ty(c, c.fields[fi].ty_id);
+        if !hir_is_scalar_ty(fty) { h.aborted = 1; ret 0; }
+        save vn: long in 0..16384 = hir_build_expr(c, h);
+        if h.aborted == 1 || !eat(c, 36) { h.aborted = 1; ret 0; }
+        save rt: Ty = get_ty(c, h.nodes[vn].ty_id);
+        if fty.kind == TyKind::Int && !hir_fits_int(rt, fty) { h.aborted = 1; ret 0; }
+        check_assignable(c, rt, fty);
+        ret hir_node(h, HOp::FieldStore, 0, c.fields[fi].ty_id, vi, vn, foff, 0, 0);
+    }
+    // Indexed store: `name[idx] = expr;`
+    if k == 1 && peek_kind_at(c, 1) == 34 {
+        save vname: Tok = expect_ident(c);
+        save _lb: bool = eat(c, 34);
+        save vi = hir_find_var(c, h, vname.start, vname.len);
+        if vi >= 64 { h.aborted = 1; ret 0; }
+        save vty: Ty = get_ty(c, h.vars[vi].cur_ty_id);
+        if (vty.kind != TyKind::Slice && vty.kind != TyKind::Array) || vty.mutable == 0 { h.aborted = 1; ret 0; }
+        save idx_n: long in 0..16384 = hir_build_expr(c, h);
+        if h.aborted == 1 || !eat(c, 35) || !eat(c, 42) { h.aborted = 1; ret 0; }
+        save it: Ty = get_ty(c, h.nodes[idx_n].ty_id);
+        if it.kind != TyKind::Int || it.lo < 0 { h.aborted = 1; ret 0; }
+        save below_len: bool = (it.len_fact_kind == LenFactKind::Below && vty.len_fact_kind == LenFactKind::Is && it.len_fact_id == vty.len_fact_id);
+        if !below_len && (it.unbounded_u64 == 1 || i64_to_usize(it.hi) >= vty.len_lo) { h.aborted = 1; ret 0; }
+        save etid: long = vty.elem_ty_id;
+        if etid >= 65536 { h.aborted = 1; ret 0; }
+        save elem: Ty = get_ty(c, etid);
+        save esz: long = vty.elem_size;
+        if !hir_is_scalar_ty(elem) || esz > 8 || (esz != 1 && esz != 2 && esz != 4 && esz != 8) { h.aborted = 1; ret 0; }
+        save vn: long in 0..16384 = hir_build_expr(c, h);
+        if h.aborted == 1 || !eat(c, 36) { h.aborted = 1; ret 0; }
+        save rt: Ty = get_ty(c, h.nodes[vn].ty_id);
+        if elem.kind == TyKind::Int && !hir_fits_int(rt, elem) { h.aborted = 1; ret 0; }
+        check_assignable(c, rt, elem);
+        save base_n = hir_node(h, HOp::VarRead, 0, h.vars[vi].cur_ty_id, vi, 0, 0, 0, 0);
+        ret hir_node(h, HOp::IndexStore, esz as byte, etid, base_n, idx_n, vn, 0, 0);
+    }
+    // Struct-field indexed store: `name.field[idx] = expr;`
+    if k == 1 && peek_kind_at(c, 1) == 39 && peek_kind_at(c, 2) == 1 && peek_kind_at(c, 3) == 34 {
+        save vname: Tok = expect_ident(c);
+        save _dot: bool = eat(c, 39);
+        save fname: Tok = expect_ident(c);
+        save _lb: bool = eat(c, 34);
+        save vi = hir_find_var(c, h, vname.start, vname.len);
+        if vi >= 64 { h.aborted = 1; ret 0; }
+        save vty: Ty = get_ty(c, h.vars[vi].decl_ty_id);
+        save sid: long = vty.struct_id;
+        if vty.kind != TyKind::Struct || sid >= 256 { h.aborted = 1; ret 0; }
+        save fi: long = find_field(c, sid, fname.start, fname.len);
+        if fi >= 2048 { h.aborted = 1; ret 0; }
+        save foff: long in 0..65536 = c.fields[fi].offset;
+        save fty: Ty = get_ty(c, c.fields[fi].ty_id);
+        if fty.kind != TyKind::Slice || fty.mutable == 0 { h.aborted = 1; ret 0; }
+        save idx_n: long in 0..16384 = hir_build_expr(c, h);
+        if h.aborted == 1 || !eat(c, 35) || !eat(c, 42) { h.aborted = 1; ret 0; }
+        save it: Ty = get_ty(c, h.nodes[idx_n].ty_id);
+        if it.kind != TyKind::Int || it.lo < 0 || it.unbounded_u64 == 1 || i64_to_usize(it.hi) >= fty.len_lo { h.aborted = 1; ret 0; }
+        save etid: long = fty.elem_ty_id;
+        if etid >= 65536 { h.aborted = 1; ret 0; }
+        save elem: Ty = get_ty(c, etid);
+        save esz: long = fty.elem_size;
+        if !hir_is_scalar_ty(elem) || esz > 8 || (esz != 1 && esz != 2 && esz != 4 && esz != 8) { h.aborted = 1; ret 0; }
+        save vn: long in 0..16384 = hir_build_expr(c, h);
+        if h.aborted == 1 || !eat(c, 36) { h.aborted = 1; ret 0; }
+        save rt: Ty = get_ty(c, h.nodes[vn].ty_id);
+        if elem.kind == TyKind::Int && !hir_fits_int(rt, elem) { h.aborted = 1; ret 0; }
+        check_assignable(c, rt, elem);
+        save svar_n = hir_node(h, HOp::VarRead, 0, h.vars[vi].cur_ty_id, vi, 0, 0, 0, 0);
+        save fidx: long = sub_u(fi, c.structs[sid].field_start);
+        save base_n = hir_node(h, HOp::Field, 0, c.fields[fi].ty_id, svar_n, fidx, foff, 0, 0);
+        ret hir_node(h, HOp::IndexStore, esz as byte, etid, base_n, idx_n, vn, 0, 0);
+    }
+    // Void/expression call statement: `foo(...);`
+    if k == 1 && peek_kind_at(c, 1) == 30 {
+        save vn: long in 0..16384 = hir_build_expr(c, h);
+        if h.aborted == 1 || !eat(c, 36) { h.aborted = 1; ret 0; }
+        ret hir_node(h, HOp::ExprStmt, 0, 0, vn, 0, 0, 0, 0);
+    }
+    // Any other statement (while, match, exit, break, continue, postfix assign, etc.) -> fallback
+    h.aborted = 1;
+    ret 0;
+}
+
+fn hir_mark_fail(h: mut HirCtx, fid: long in 0..512, reason: byte, line: long) {
+    h.fns[fid].valid = 0;
+    h.fns[fid].fail_reason = reason;
+    h.fns[fid].fail_line = line;
+}
+
+fn hir_try_build_fn(c: mut Compiler, h: mut HirCtx, fid: long in 0..512) -> bool {
+    if c.fns[fid].req_count > 0 { hir_mark_fail(h, fid, 1, 0); ret false; }
+    save pcnt: long = c.fns[fid].param_count;
+    if pcnt > 6 { hir_mark_fail(h, fid, 2, 0); ret false; }
+    save rty: Ty = get_ty(c, c.fns[fid].ret_ty_id);
+    if !hir_is_scalar_ty(rty) && rty.kind != TyKind::Void { hir_mark_fail(h, fid, 3, 0); ret false; }
+
+    save pstart: long = c.fns[fid].param_start;
+    if pstart >= 4096 { ret false; }
+    h.var_len = 0;
+    h.aborted = 0;
+    h.fn_has_calls = 0;
+    h.fn_has_loops = 0;
+    h.fn_writes_mem = 0;
+    h.cur_ret_ty_id = c.fns[fid].ret_ty_id;
+
+    save mut raw_pcnt: long in 0..15 = 0;
+    for pi in 0..pcnt {
+        if pi < 6 {
+            save p_idx: long = pstart + pi;
+            if p_idx >= 4096 { ret false; }
+            save mut pty: Ty = get_ty(c, c.params[p_idx].ty_id);
+            if !hir_is_scalar_ty(pty) && pty.kind != TyKind::Struct && pty.kind != TyKind::Slice {
+                hir_mark_fail(h, fid, 4, 0);
+                ret false;
+            }
+            if pty.kind == TyKind::Slice {
+                if raw_pcnt > 4 || pty.is_owned == 1 { hir_mark_fail(h, fid, 4, 0); ret false; }
+                raw_pcnt = raw_pcnt + 2;
+                pty.len_fact_kind = LenFactKind::Is;
+                pty.len_fact_id = pi;
+            } else {
+                if raw_pcnt > 5 { hir_mark_fail(h, fid, 2, 0); ret false; }
+                raw_pcnt = raw_pcnt + 1;
+            }
+            save ptid = intern_ty(c, pty);
+            save _v = hir_push_var(h, c.params[p_idx].name_start, c.params[p_idx].name_len, 0, ptid, ptid);
+        }
+    }
+
+    save saved_pos = c.pos;
+    save saved_nlen = h.node_len;
+    save saved_llen = h.list_len;
+    save btok: long = c.fns[fid].body_tok;
+    if btok > 262144 { hir_mark_fail(h, fid, 5, 0); ret false; }
+    c.pos = btok;
+    save root: long in 0..16384 = hir_build_block(c, h);
+    save stop_tok: Tok = peek_tok(c);
+    save stop_line: long = stop_tok.line;
+    c.pos = saved_pos;
+
+    if h.aborted == 1 || root == 0 {
+        if c.explain == 1 {
+            save st: Tok = stop_tok;
+            if st.kind != 3 && st.len > 0 {
+                print("explain: hir: stopped at `");
+                print_ascii_bytes(c.src, st.start, st.len);
+                print("` in ");
+                print_ascii_bytes(c.src, c.fns[fid].name_start, c.fns[fid].name_len);
+                print("\n");
+            }
+        }
+        hir_mark_fail(h, fid, 5, stop_line);
+        h.node_len = saved_nlen;
+        h.list_len = saved_llen;
+        ret false;
+    }
+    save ncnt: long = sub_u(h.node_len, saved_nlen);
+    save pcnt_b: long in 0..7 = 0;
+    h.fns[fid] = HirFn {
+        valid: 1,
+        root: root,
+        param_count: pcnt as long,
+        var_count: h.var_len,
+        node_count: ncnt,
+        has_calls: h.fn_has_calls,
+        has_loops: h.fn_has_loops,
+        node_start: saved_nlen,
+        writes_mem: h.fn_writes_mem,
+        pure: 0,
+        fail_reason: 0,
+        fail_line: 0,
+    };
+    ret true;
+}

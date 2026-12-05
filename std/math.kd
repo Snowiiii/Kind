@@ -1,0 +1,65 @@
+// ===================== std/math.kd =====================
+// Strict, overflow-free math helpers.
+
+fn min_long(a: long, b: long) -> long {
+    if a < b { ret a; }
+    ret b;
+}
+
+fn max_long(a: long, b: long) -> long {
+    if a > b { ret a; }
+    ret b;
+}
+
+fn min_signed(a: signed long, b: signed long) -> signed long {
+    if a < b { ret a; }
+    ret b;
+}
+
+fn max_signed(a: signed long, b: signed long) -> signed long {
+    if a > b { ret a; }
+    ret b;
+}
+
+fn clamp_long(v: long, lo: long, hi: long) -> long requires lo <= hi {
+    if v < lo { ret lo; }
+    if v > hi { ret hi; }
+    ret v;
+}
+
+fn abs_signed(v: signed long in -9223372036854775806..9223372036854775807) -> long {
+    if v < 0 { ret (-v) as long; }
+    ret v as long;
+}
+
+fn gcd(a: pos long, b: pos long) -> pos long {
+    save mut x: pos long = a;
+    save mut y: long = b;
+    while y > 0 {
+        save r: long = x % y;
+        x = y;
+        y = r;
+    }
+    ret x;
+}
+
+fn isqrt(n: long in 0..4611686018427387904) -> long {
+    save mut lo: long in 0..2147483649 = 0;
+    save mut hi: long in 0..2147483649 = 2147483648;
+    while lo < hi {
+        save mid: long in 0..2147483649 = (lo + hi + 1) / 2;
+        if mid * mid <= n { lo = mid; } else { hi = mid - 1; }
+    }
+    ret lo;
+}
+
+// Returns 0 when the result would exceed 2^62.
+fn pow_long(base: long in 0..2147483648, exp: long in 0..64) -> long {
+    save mut r: long in 0..4611686018427387905 = 1;
+    for i in 0..exp {
+        if r > 2147483648 { ret 0; }
+        r = r * base;
+        if r > 4611686018427387904 { ret 0; }
+    }
+    ret r;
+}

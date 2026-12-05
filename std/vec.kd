@@ -1,0 +1,33 @@
+// ===================== std/vec.kd =====================
+// Fixed-capacity (256) byte vector backed by `alloc`; no hidden reallocation.
+// `vecb_push` returns false when full so callers handle overflow explicitly.
+// The storage is released at process exit (`free` only accepts plain variables).
+
+struct VecByte { data: mut [byte; 256..257], len: long in 0..257 }
+
+fn vecb_new() -> VecByte {
+    ret VecByte { data: alloc(byte, 256), len: 0 };
+}
+
+fn vecb_len(v: VecByte) -> long {
+    ret v.len;
+}
+
+fn vecb_push(v: mut VecByte, b: byte) -> bool {
+    save n = v.len;
+    if n < 256 {
+        v.data[n] = b;
+        v.len = n + 1;
+        ret true;
+    }
+    ret false;
+}
+
+fn vecb_get(v: VecByte, i: long) -> byte {
+    if i < v.len && i < 256 { ret v.data[i]; }
+    ret 0;
+}
+
+fn vecb_clear(v: mut VecByte) {
+    v.len = 0;
+}

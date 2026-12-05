@@ -1,0 +1,59 @@
+import "../std/ascii.kd";
+import "../std/mem.kd";
+import "../std/str.kd";
+
+test "str_ends_with / count" {
+    save s: [byte; 5] = ['h', 'e', 'l', 'l', 'o'];
+    save suf: [byte; 2] = ['l', 'o'];
+    assert str_ends_with(s, suf);
+    assert !str_ends_with(suf, s);
+    assert str_count_byte(s, 'l') == 2;
+}
+
+test "str_find" {
+    save s: [byte; 5] = ['h', 'e', 'l', 'l', 'o'];
+    save n: [byte; 2] = ['l', 'l'];
+    save m: [byte; 1] = ['z'];
+    match str_find(s, n) {
+        ByteIndex::NotFound => { assert false; }
+        ByteIndex::At(i) => { assert i == 2; }
+    }
+    match str_find(s, m) {
+        ByteIndex::NotFound => { assert true; }
+        ByteIndex::At(i) => { assert false; }
+    }
+}
+
+test "case conversion" {
+    save mut s: [byte; 3] = ['a', 'B', '1'];
+    str_to_upper(s);
+    assert s[0] == 'A' && s[1] == 'B' && s[2] == '1';
+    str_to_lower(s);
+    assert s[0] == 'a' && s[1] == 'b' && s[2] == '1';
+}
+
+test "parse_signed" {
+    save a: [byte; 3] = ['-', '4', '2'];
+    save b: [byte; 2] = ['4', '2'];
+    save c: [byte; 1] = ['-'];
+    match parse_signed(a) {
+        ParseSignedResult::Err => { assert false; }
+        ParseSignedResult::Ok(v) => { assert v == -42; }
+    }
+    match parse_signed(b) {
+        ParseSignedResult::Err => { assert false; }
+        ParseSignedResult::Ok(v) => { assert v == 42; }
+    }
+    match parse_signed(c) {
+        ParseSignedResult::Err => { assert true; }
+        ParseSignedResult::Ok(v) => { assert false; }
+    }
+}
+
+test "fmt_long" {
+    save mut out: [byte; 8] = [0, 0, 0, 0, 0, 0, 0, 0];
+    assert fmt_long(out, 1205) == 4;
+    assert out[0] == '1' && out[3] == '5';
+    assert fmt_long(out, 0) == 1;
+    assert out[0] == '0';
+}
